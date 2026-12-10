@@ -49,9 +49,14 @@ Sequence-motif tools from the same line of work: [motifscan](https://github.com/
 ## Install
 
 ```bash
-git clone <this repository> && cd autoseed_graph
-pip install .                  # numpy, networkx; builds the C core
-pip install ".[test,examples]" # + pytest, pandas, pyarrow, scipy
+pip install "git+https://github.com/jutaipal/autoseed_graph"   # numpy, networkx; builds the C core
+```
+
+For the examples and tests, clone the repository:
+
+```bash
+git clone https://github.com/jutaipal/autoseed_graph && cd autoseed_graph
+pip install ".[test,examples]"     # + pytest, pandas, pyarrow, scipy
 cd tests && python -m pytest -q    # about 1 minute
 ```
 
