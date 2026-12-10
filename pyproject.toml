@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoseed_graph"
+version = "0.1.0"
+description = "Experimental generalisation of Autoseed local-maximum motif discovery (Nitta et al. 2015) from sequences to grids and labelled graphs"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.21", "networkx>=2.8"]
+keywords = ["motif discovery", "network motifs", "connectome", "graph mining", "autoseed", "k-mer"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+examples = ["pandas", "pyarrow", "scipy"]
+
+[project.urls]
+"Sequence motif tools (motifscan)" = "https://github.com/jutaipal/motifscan"
+
+[tool.setuptools]
+packages = ["autoseed_graph"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

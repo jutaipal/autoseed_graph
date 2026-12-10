@@ -1,0 +1,4 @@
+include README.md CHANGES.md
+include src/fastmotifs.c
+recursive-include tests *.py
+recursive-include examples *.py
