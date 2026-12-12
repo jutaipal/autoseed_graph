@@ -3,7 +3,7 @@
 (b) label permutation: labels swapped between nearby neurons (same spatial bin), type table within tol.
 Edge sign = presynaptic type's modal neurotransmitter (so it moves with the label in (b)).
 Optional keep-features: edges of given motif occurrences are frozen in (a).
-Usage: fly_nulls.py null(spatial|labels) bin_um n_null k_max z_min out.csv [max_rounds] [side]
+Usage: fly_nulls.py null(spatial|labels) bin_um n_null k_max z_min out.csv [max_rounds] [side] [support: sets|mni]
 Keep-features rounds stop when no 3-node fragment passes z_min (or after max_rounds).
 Data: DATA/ol_<side>_nodes.csv, DATA/ol_<side>_edges_syn5.csv (fly_build.py), FlyWire annotations.
 """
@@ -16,6 +16,7 @@ from autoseed_graph import fastmotifs as fm
 null, bin_um, n_null, k_max, z_min, out_csv = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
 rounds = int(sys.argv[7]) if len(sys.argv) > 7 else 1
 side = sys.argv[8] if len(sys.argv) > 8 else "right"
+support = sys.argv[9] if len(sys.argv) > 9 else "sets"
 DATA = os.environ.get("FLYWIRE_DATA", "data_fly")  # folder with the FlyWire files (see README)
 nodes = pd.read_csv(f"{DATA}/ol_{side}_nodes.csv")
 ann = pd.read_csv(f"{DATA}/ann/supplemental_files/Supplemental_file1_neuron_annotations.tsv", sep="\t",
@@ -53,7 +54,7 @@ rows, kept, frozen = [], [], set()
 for rnd in range(1, rounds + 1):
     t = time.time(); nulls = make_nulls(frozen)
     print(f"round {rnd}: {n_null} {null} nulls in {time.time() - t:.0f}s", flush=True)
-    res, labels = fm.grow(G, nulls, 3, k_max, edge_label="sign", min_count=20, score="excess", z_min=z_min)
+    res, labels = fm.grow(G, nulls, 3, k_max, edge_label="sign", min_count=20, score="excess", z_min=z_min, support=support)
     print(f"  round {rnd}: {len(res.get(3, []))} new 3-node maxima", flush=True)
     if not res.get(3):
         print(f"converged: no 3-node fragment passes z >= {z_min}", flush=True)

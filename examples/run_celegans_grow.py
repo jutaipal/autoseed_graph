@@ -1,6 +1,6 @@
 """C. elegans chemical connectome: neuron-class-labelled fragments grown from k0 to k_max,
 scored against reciprocity-preserving nulls.
-Usage: run_celegans_grow.py <folder with nodes.csv, edges.csv> k0 k_max n_null min_count
+Usage: run_celegans_grow.py <folder with nodes.csv, edges.csv> k0 k_max n_null min_count [support: sets|mni]
 Writes celegans_grow_local_maxima.csv in the current folder."""
 import os, sys, time
 import numpy as np, pandas as pd, networkx as nx
@@ -9,6 +9,7 @@ from autoseed_graph.graph_motifs import grow, randomized_reciprocal, fragment_ar
 from celegans_classes import neuron_classes
 
 data, k0, k_max, n_null, min_count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+support = sys.argv[6] if len(sys.argv) > 6 else "sets"
 n = pd.read_csv(f"{data}/nodes.csv"); e = pd.read_csv(f"{data}/edges.csv")
 n.columns = ["index", "node_type", "node_subtype", "name", "pos"]; e.columns = ["source", "target", "connectivity"]
 cls = neuron_classes(zip(n["name"], n["node_type"]))
@@ -20,7 +21,7 @@ G.add_edges_from((r.target, r.source) for r in e.itertuples() if r.source != r.t
 
 t = time.time()
 nulls = [randomized_reciprocal(G, seed=s) for s in range(n_null)]
-res, labels = (autoseed_graph.fastmotifs or autoseed_graph.graph_motifs).grow(G, nulls, k0, k_max, min_count=min_count)
+res, labels = (autoseed_graph.fastmotifs or autoseed_graph.graph_motifs).grow(G, nulls, k0, k_max, min_count=min_count, support=support)
 print(f"done in {time.time() - t:.0f}s")
 
 def describe(key):

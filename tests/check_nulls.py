@@ -40,3 +40,20 @@ for tol in (None, 0.0, 0.1):
     assert abs(err - H.graph["table_error"]) < 1e-9 and (tol is None or err <= tol + 1e-12)
     assert all(H.edges[e]["sign"] == sign_of[H.nodes[e[0]]["label"]] for e in H.edges)
     print(f"ok  permuted_labels tol={tol}: wiring same, labels/strata kept, table error {err:.3f}, swaps {H.graph['label_swaps_accepted']}")
+
+# randomized_undirected: symmetric, per-label degrees kept, labels kept, edges rewired
+from collections import Counter as _C
+U = nx.gnm_random_graph(200, 600, seed=7)
+D = nx.DiGraph()
+for u in U: D.add_node(u, label=f"T{u % 3}")
+for a, b in U.edges:
+    lab = int(rng.integers(1, 4))
+    D.add_edge(a, b, kind=lab); D.add_edge(b, a, kind=lab)
+H = py.randomized_undirected(D, seed=3, group=lambda u, v, d: d["kind"])
+assert all(H.has_edge(b, a) and H.edges[a, b]["kind"] == H.edges[b, a]["kind"] for a, b in H.edges)
+deg = lambda X: _C((u, X.edges[u, v]["kind"]) for u, v in X.edges)
+assert deg(H) == deg(D) and H.number_of_edges() == D.number_of_edges()
+assert not any(a == b for a, b in H.edges)
+changed = len({frozenset(e) for e in H.edges} - {frozenset(e) for e in D.edges})
+assert changed > 0.5 * U.number_of_edges()
+print(f"ok  randomized_undirected: symmetric, per-label degrees kept, {changed} of {U.number_of_edges()} edges rewired")

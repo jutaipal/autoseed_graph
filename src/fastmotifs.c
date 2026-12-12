@@ -65,6 +65,33 @@ static void table_add(table_t *t, const uint8_t *key, int64_t c) {
     t->used[i] = 1; memcpy(t->keys + i * t->kl, key, t->kl); t->cnt[i] = c; t->size++;
 }
 
+/* keep the minimum count per key */
+static void table_min(table_t *t, const uint8_t *key, int64_t c) {
+    if (2 * (t->size + 1) > t->cap) table_grow(t);
+    uint64_t i = hash_bytes(key, t->kl) & (uint64_t)(t->cap - 1);
+    while (t->used[i]) {
+        if (memcmp(t->keys + i * t->kl, key, t->kl) == 0) { if (c < t->cnt[i]) t->cnt[i] = c; return; }
+        i = (i + 1) & (uint64_t)(t->cap - 1);
+    }
+    t->used[i] = 1; memcpy(t->keys + i * t->kl, key, t->kl); t->cnt[i] = c; t->size++;
+}
+
+/* Minimum-image support: trip holds distinct (key, orbit byte, node int32) triples (key length kl);
+   out gets, per key, the minimum over orbits of the number of distinct nodes. */
+static void mni_reduce(table_t *trip, int kl, table_t *out) {
+    table_t ko; table_init(&ko, kl + 1, 1024);
+    for (int64_t i = 0; i < trip->cap; i++) if (trip->used[i]) table_add(&ko, trip->keys + i * trip->kl, 1);
+    table_init(out, kl, 1024);
+    for (int64_t i = 0; i < ko.cap; i++) if (ko.used[i]) table_min(out, ko.keys + i * ko.kl, ko.cnt[i]);
+    table_free(&ko);
+}
+
+static void add_triples(table_t *t, const uint8_t *key, int kl, const int32_t *U, const int *orb, int k) {
+    uint8_t buf[2 * (KMAX + 1) + (KMAX + 1) * (KMAX + 1) + 5];
+    memcpy(buf, key, kl);
+    for (int i = 0; i < k; i++) { buf[kl] = (uint8_t)orb[i]; memcpy(buf + kl + 1, &U[i], 4); table_add(t, buf, 1); }
+}
+
 /* ---------------------------------------------------------------- raw key */
 static int8_t edge_label(const graph_t *g, int a, int b) {
     int64_t lo = g->optr[a], hi = g->optr[a + 1] - 1;
@@ -76,16 +103,18 @@ static int8_t edge_label(const graph_t *g, int a, int b) {
     return 0;
 }
 
-static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out);
+static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out, int *orb);
 
-/* canonical key of the induced subgraph on node set U */
-static void raw_key(const graph_t *g, const int32_t *U, int k, uint8_t *key) {
+/* canonical key of the induced subgraph on node set U; orb (optional): orbit of each node of U */
+static void raw_key_orb(const graph_t *g, const int32_t *U, int k, uint8_t *key, int *orb) {
     uint16_t L[KMAX]; int8_t A[KMAX * KMAX];
     for (int i = 0; i < k; i++) L[i] = g->lab[U[i]];
     for (int i = 0; i < k; i++)
         for (int j = 0; j < k; j++) A[i * k + j] = (i == j) ? 0 : edge_label(g, U[i], U[j]);
-    canon(k, L, A, key);
+    canon(k, L, A, key, orb);
 }
+
+static void raw_key(const graph_t *g, const int32_t *U, int k, uint8_t *key) { raw_key_orb(g, U, k, key, NULL); }
 
 /* ---------------------------------------------------------------- canonical form
  * Exact replica of graph_motifs.canonical (Python): colour refinement with the same
@@ -126,6 +155,7 @@ static int n_distinct(const int *c, int k) {
 typedef struct {
     int k; const int8_t *A; int order[KMAX]; int used[KMAX]; int cellof[KMAX]; int poscell[KMAX];
     int8_t best[KMAX * KMAX]; int has_best;
+    uint16_t posmask[KMAX];  /* per node: canonical positions it takes in optimal orders (orbits) */
 } perm_t;
 
 static void perm_rec(perm_t *s, int pos) {
@@ -133,9 +163,10 @@ static void perm_rec(perm_t *s, int pos) {
     if (pos == k) {
         int8_t cur[KMAX * KMAX];
         for (int i = 0; i < k; i++) for (int j = 0; j < k; j++) cur[i * k + j] = s->A[s->order[i] * k + s->order[j]];
-        int better = !s->has_best;
-        if (!better) for (int t = 0; t < k * k; t++) if (cur[t] != s->best[t]) { better = cur[t] < s->best[t]; break; }
-        if (better) { memcpy(s->best, cur, k * k); s->has_best = 1; }
+        int c = s->has_best ? 0 : -1;
+        if (s->has_best) for (int t = 0; t < k * k; t++) if (cur[t] != s->best[t]) { c = cur[t] < s->best[t] ? -1 : 1; break; }
+        if (c < 0) { memcpy(s->best, cur, k * k); s->has_best = 1; for (int i = 0; i < k; i++) s->posmask[s->order[i]] = (uint16_t)(1u << i); }
+        else if (c == 0) for (int i = 0; i < k; i++) s->posmask[s->order[i]] |= (uint16_t)(1u << i);
         return;
     }
     for (int v = 0; v < k; v++)
@@ -146,8 +177,10 @@ static void perm_rec(perm_t *s, int pos) {
         }
 }
 
-/* labels/A in any node order -> canonical key bytes (k uint16 labels LE, k*k int8). */
-static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out) {
+/* labels/A in any node order -> canonical key bytes (k uint16 labels LE, k*k int8). orb (optional):
+   per input node, its orbit = smallest canonical position it takes over all optimal orders (the optimal
+   orders differ by automorphisms of the canonical pattern). */
+static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out, int *orb) {
     int col[KMAX], nw[KMAX];
     for (int i = 0; i < k; i++) { int r = 0; for (int j = 0; j < k; j++) if (labels[j] < labels[i]) { int dup = 0; for (int q = 0; q < j; q++) if (labels[q] == labels[j]) { dup = 1; break; } r += !dup; } col[i] = r; }
     sig_t sg[KMAX];
@@ -181,12 +214,13 @@ static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out) 
     int p = 0;
     for (int ci = 0; ci < ncol; ci++) for (int i = 0; i < k; i++) if (col[i] == sorted_cols[ci]) { uint16_t l = labels[i]; out[2 * p] = l & 0xff; out[2 * p + 1] = l >> 8; p++; }
     memcpy(out + 2 * k, s.best, k * k);
+    if (orb) for (int i = 0; i < k; i++) { int b = 0; while (!(s.posmask[i] >> b & 1u)) b++; orb[i] = b; }
 }
 
 /* exported for testing: canonical keys of n patterns (labels n x k, A n x k*k) */
 void canon_many(int n, int k, const uint16_t *labels, const int8_t *A, uint8_t *out) {
     #pragma omp parallel for schedule(dynamic, 64)
-    for (int i = 0; i < n; i++) canon(k, labels + (int64_t)i * k, A + (int64_t)i * k * k, out + (int64_t)i * (2 * k + k * k));
+    for (int i = 0; i < n; i++) canon(k, labels + (int64_t)i * k, A + (int64_t)i * k * k, out + (int64_t)i * (2 * k + k * k), NULL);
 }
 
 /* ---------------------------------------------------------------- ESU */
@@ -198,6 +232,7 @@ typedef struct {
     int mode; table_t *tab;                              /* mode 0: count raw keys */
     const uint8_t *allowed; int64_t n_allowed;           /* only keys in allowed (if set) */
     int part, n_parts;                                   /* only keys with hash % n_parts == part */
+    int mni;                                             /* count (key, orbit, node) triples */
     int32_t *rows; int64_t nrows, caprows;
 } esu_t;
 
@@ -234,9 +269,14 @@ static int inv_part(const esu_t *e) {
 
 static void emit(esu_t *e) {
     if (e->n_parts > 1 && inv_part(e) != e->part) return;
-    raw_key(e->g, e->sub, e->k, e->key);
+    int orb[KMAX];
+    raw_key_orb(e->g, e->sub, e->k, e->key, e->mni ? orb : NULL);
     if (e->allowed && !key_allowed(e)) return;
-    if (e->mode == 0) { table_add(e->tab, e->key, 1); return; }
+    if (e->mode == 0) {
+        if (e->mni) add_triples(e->tab, e->key, 2 * e->k + e->k * e->k, e->sub, orb, e->k);
+        else table_add(e->tab, e->key, 1);
+        return;
+    }
     if (e->nrows == e->caprows) { e->caprows = e->caprows * 2 + 1024; e->rows = realloc(e->rows, (size_t)e->caprows * e->k * sizeof(int32_t)); }
     memcpy(e->rows + e->nrows * e->k, e->sub, e->k * sizeof(int32_t)); e->nrows++;
 }
@@ -267,8 +307,8 @@ static void extend(esu_t *e, int depth, int32_t *ext, int64_t next) {
 }
 
 static void esu_run(const graph_t *g, int k, int nthreads, int mode, const uint8_t *allowed, int64_t n_allowed,
-                    int part, int n_parts, table_t *out_tab, int32_t **out_rows, int64_t *out_nrows) {
-    int kl = 2 * k + k * k;
+                    int part, int n_parts, int mni, table_t *out_tab, int32_t **out_rows, int64_t *out_nrows) {
+    int kl = 2 * k + k * k + (mni ? 5 : 0);  /* table key length (triples with mni) */
     int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
     table_t *tabs = calloc(nt, sizeof(table_t));
     esu_t *es = calloc(nt, sizeof(esu_t));
@@ -277,7 +317,7 @@ static void esu_run(const graph_t *g, int k, int nthreads, int mode, const uint8
         int t = omp_get_thread_num();
         esu_t *e = &es[t];
         e->g = g; e->k = k; e->mode = mode; e->allowed = allowed; e->n_allowed = n_allowed;
-        e->part = part; e->n_parts = n_parts;
+        e->part = part; e->n_parts = n_parts; e->mni = mni;
         e->mark = calloc(g->n, sizeof(int32_t));
         for (int d = 0; d <= k; d++) e->ext[d] = malloc((size_t)(g->n + 1) * sizeof(int32_t));
         if (mode == 0) { table_init(&tabs[t], kl, 1024); e->tab = &tabs[t]; }
@@ -325,11 +365,12 @@ static void set_graph(graph_t *g, int n, const int64_t *nptr, const int32_t *nid
 
 /* Count canonical keys of all connected induced k-node sets.
    allowed (sorted by memcmp, n_allowed keys) or NULL: count only these keys.
-   Only keys with count >= min_count are returned. n_parts > 1: enumerate n_parts times,
+   Only keys with count >= min_count are returned (support 0: number of node sets; 1: minimum-image
+   support, the minimum over orbits of the number of distinct nodes). n_parts > 1: enumerate n_parts times,
    each pass keeping keys with hash % n_parts == pass (exact; memory / n_parts). */
 result_t *esu_count(int n, const int64_t *nptr, const int32_t *nidx, const int64_t *optr, const int32_t *oidx,
                     const int8_t *olab, const uint16_t *lab, int k, const uint8_t *allowed, int64_t n_allowed,
-                    int64_t min_count, int n_parts, int nthreads) {
+                    int64_t min_count, int n_parts, int support, int nthreads) {
     graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
     int kl = 2 * k + k * k;
     result_t *r = calloc(1, sizeof(result_t));
@@ -339,7 +380,8 @@ result_t *esu_count(int n, const int64_t *nptr, const int32_t *nidx, const int64
     if (n_parts < 1) n_parts = 1;
     for (int part = 0; part < n_parts; part++) {
         table_t tab;
-        esu_run(&g, k, nthreads, 0, n_allowed > 0 ? allowed : NULL, n_allowed, part, n_parts, &tab, NULL, NULL);
+        esu_run(&g, k, nthreads, 0, n_allowed > 0 ? allowed : NULL, n_allowed, part, n_parts, support, &tab, NULL, NULL);
+        if (support) { table_t red; mni_reduce(&tab, kl, &red); table_free(&tab); tab = red; }
         for (int64_t i = 0; i < tab.cap; i++)
             if (tab.used[i] && tab.cnt[i] >= min_count) {
                 if (r->m == cap) { cap *= 2; r->keys = realloc(r->keys, (size_t)cap * kl); r->counts = realloc(r->counts, (size_t)cap * sizeof(int64_t)); }
@@ -357,7 +399,7 @@ result_t *esu_collect(int n, const int64_t *nptr, const int32_t *nidx, const int
     graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
     result_t *r = calloc(1, sizeof(result_t));
     r->k = k;
-    esu_run(&g, k, nthreads, 1, allowed, n_allowed, 0, 1, NULL, &r->rows, &r->m);
+    esu_run(&g, k, nthreads, 1, allowed, n_allowed, 0, 1, 0, NULL, &r->rows, &r->m);
     return r;
 }
 
@@ -409,6 +451,129 @@ void raw_keys(int n, const int64_t *optr, const int32_t *oidx, const int8_t *ola
     int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
     #pragma omp parallel for num_threads(nt) schedule(static)
     for (int64_t r = 0; r < nrows; r++) raw_key(&g, rows + r * k, k, out + r * kl);
+}
+
+/* ---------------------------------------------------------------- memory-bounded extension
+ * Extensions U + {w} (w an undirected neighbour of U, w not in U) of seed occurrences U (rows, k nodes
+ * each, any order). Each (k+1)-set is handled once, from its lexicographically smallest k-subset that is
+ * a seed occurrence (a k-subset whose canonical key is in seed_keys), so no list of extended sets is
+ * stored. mode 0: count canonical keys (only keys in allowed if n_allowed > 0; keys with count >=
+ * min_count returned). mode 1: return the (k+1)-node sets (sorted ascending) whose key is in allowed. */
+static int key_in(const uint8_t *keys, int64_t n, int kl, const uint8_t *key) {
+    int64_t lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int64_t m = (lo + hi) / 2;
+        int c = memcmp(keys + m * kl, key, kl);
+        if (c == 0) return 1;
+        if (c < 0) lo = m + 1; else hi = m - 1;
+    }
+    return 0;
+}
+
+static int cmp_rows(const int32_t *a, const int32_t *b, int k) {
+    for (int i = 0; i < k; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+
+static void sort_small(int32_t *v, int k) {
+    for (int i = 1; i < k; i++) { int32_t x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
+}
+
+static result_t *extend_run(const graph_t *g, const int32_t *rows, int64_t nrows, int k, const uint8_t *seed_keys,
+                            int64_t n_seed, const uint8_t *allowed, int64_t n_allowed, int64_t min_count, int mode,
+                            int support, int nthreads) {
+    int k2 = k + 1, kl = 2 * k + k * k, kl2 = 2 * k2 + k2 * k2, klt = kl2 + (support ? 5 : 0);
+    int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
+    table_t *tabs = calloc(nt, sizeof(table_t));
+    int32_t **buf = calloc(nt, sizeof(int32_t *)); int64_t *nb = calloc(nt, sizeof(int64_t)), *cb = calloc(nt, sizeof(int64_t));
+    #pragma omp parallel num_threads(nt)
+    {
+        int t = omp_get_thread_num();
+        int64_t *stamp = malloc((size_t)g->n * sizeof(int64_t));
+        for (int64_t i = 0; i < g->n; i++) stamp[i] = -1;
+        uint8_t key[2 * KMAX + KMAX * KMAX], skey[2 * KMAX + KMAX * KMAX];
+        int orb[KMAX + 1];
+        if (mode == 0) table_init(&tabs[t], klt, 1024);
+        #pragma omp for schedule(dynamic, 64)
+        for (int64_t r = 0; r < nrows; r++) {
+            int32_t U[KMAX];
+            memcpy(U, rows + r * k, k * sizeof(int32_t)); sort_small(U, k);
+            for (int a = 0; a < k; a++) stamp[U[a]] = r;
+            for (int a = 0; a < k; a++)
+                for (int64_t p = g->nptr[U[a]]; p < g->nptr[U[a] + 1]; p++) {
+                    int32_t w = g->nidx[p];
+                    if (stamp[w] == r) continue;          /* in U or already tried for this U */
+                    stamp[w] = r;
+                    int32_t U2[KMAX + 1];
+                    memcpy(U2, U, k * sizeof(int32_t)); U2[k] = w; sort_small(U2, k2);
+                    int skip = 0;                          /* is there a smaller seed occurrence in U2? */
+                    for (int j = 0; j < k2 && !skip; j++) {
+                        int32_t S[KMAX]; int m = 0;
+                        for (int i = 0; i < k2; i++) if (i != j) S[m++] = U2[i];
+                        if (cmp_rows(S, U, k) >= 0) continue;
+                        raw_key(g, S, k, skey);
+                        if (key_in(seed_keys, n_seed, kl, skey)) skip = 1;
+                    }
+                    if (skip) continue;
+                    raw_key_orb(g, U2, k2, key, (mode == 0 && support) ? orb : NULL);
+                    if (n_allowed > 0 && !key_in(allowed, n_allowed, kl2, key)) continue;
+                    if (mode == 0) {
+                        if (support) add_triples(&tabs[t], key, kl2, U2, orb, k2);
+                        else table_add(&tabs[t], key, 1);
+                        continue;
+                    }
+                    if (nb[t] == cb[t]) { cb[t] = cb[t] * 2 + 4096; buf[t] = realloc(buf[t], (size_t)cb[t] * k2 * sizeof(int32_t)); }
+                    memcpy(buf[t] + nb[t] * k2, U2, k2 * sizeof(int32_t)); nb[t]++;
+                }
+        }
+        free(stamp);
+    }
+    result_t *res = calloc(1, sizeof(result_t));
+    res->k = k2; res->kl = kl2;
+    if (mode == 0) {
+        table_t tab; table_init(&tab, klt, 1024);
+        for (int t = 0; t < nt; t++) {
+            for (int64_t i = 0; i < tabs[t].cap; i++) if (tabs[t].used[i]) table_add(&tab, tabs[t].keys + i * klt, tabs[t].cnt[i]);
+            table_free(&tabs[t]);
+        }
+        if (support) { table_t red; mni_reduce(&tab, kl2, &red); table_free(&tab); tab = red; }
+        int64_t m = 0;
+        for (int64_t i = 0; i < tab.cap; i++) if (tab.used[i] && tab.cnt[i] >= min_count) m++;
+        res->m = m;
+        res->keys = malloc((size_t)(m > 0 ? m : 1) * kl2); res->counts = malloc((size_t)(m > 0 ? m : 1) * sizeof(int64_t));
+        int64_t j = 0;
+        for (int64_t i = 0; i < tab.cap; i++)
+            if (tab.used[i] && tab.cnt[i] >= min_count) { memcpy(res->keys + j * kl2, tab.keys + i * kl2, kl2); res->counts[j] = tab.cnt[i]; j++; }
+        table_free(&tab);
+    } else {
+        int64_t tot = 0;
+        for (int t = 0; t < nt; t++) tot += nb[t];
+        res->m = tot;
+        res->rows = malloc((size_t)(tot > 0 ? tot : 1) * k2 * sizeof(int32_t));
+        int64_t off = 0;
+        for (int t = 0; t < nt; t++) {
+            if (nb[t]) memcpy(res->rows + off * k2, buf[t], (size_t)nb[t] * k2 * sizeof(int32_t));
+            off += nb[t]; free(buf[t]);
+        }
+    }
+    free(tabs); free(buf); free(nb); free(cb);
+    return res;
+}
+
+result_t *extend_count(int n, const int64_t *nptr, const int32_t *nidx, const int64_t *optr, const int32_t *oidx,
+                       const int8_t *olab, const uint16_t *lab, const int32_t *rows, int64_t nrows, int k,
+                       const uint8_t *seed_keys, int64_t n_seed, const uint8_t *allowed, int64_t n_allowed,
+                       int64_t min_count, int support, int nthreads) {
+    graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
+    return extend_run(&g, rows, nrows, k, seed_keys, n_seed, allowed, n_allowed, min_count, 0, support, nthreads);
+}
+
+result_t *extend_collect(int n, const int64_t *nptr, const int32_t *nidx, const int64_t *optr, const int32_t *oidx,
+                         const int8_t *olab, const uint16_t *lab, const int32_t *rows, int64_t nrows, int k,
+                         const uint8_t *seed_keys, int64_t n_seed, const uint8_t *allowed, int64_t n_allowed,
+                         int nthreads) {
+    graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
+    return extend_run(&g, rows, nrows, k, seed_keys, n_seed, allowed, n_allowed, 1, 1, 0, nthreads);
 }
 
 void free_result(result_t *r) {

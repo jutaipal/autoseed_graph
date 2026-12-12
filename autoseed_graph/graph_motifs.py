@@ -99,14 +99,53 @@ def _esu(nbrs, k):
         yield from extend([v], {u for u in nbrs[v] if u > v}, v, nbrs[v] | {v})
 
 
-def count_fragments(G, k, label="label", edge_label=None):
+def canonical_orbits(labels, A):
+    """(canonical key, orbit of each node): the orbit of node i is the smallest position it takes
+    among all node orders that give the canonical key (orders that differ by automorphisms).
+    Brute force over all k! orders (reference implementation)."""
+    key = canonical(labels, A)
+    A = np.asarray(A)
+    k = len(labels)
+    pos = [set() for _ in range(k)]
+    for p in permutations(range(k)):
+        if (tuple(labels[i] for i in p), tuple(A[np.ix_(p, p)].ravel().tolist())) == key:
+            for position, node in enumerate(p):
+                pos[node].add(position)
+    return key, [min(x) for x in pos]
+
+
+def _support(occ, d):
+    """Minimum-image support {key: min over orbits of #distinct nodes} from occurrence sets."""
+    lab, out, _ = d
+    sup = {}
+    for key, sets in occ.items():
+        images = defaultdict(set)
+        for U in sets:
+            U = tuple(U)
+            _, orb = canonical_orbits([lab[i] for i in U], [[out[i].get(j, 0) for j in U] for i in U])
+            for node, o in zip(U, orb):
+                images[o].add(node)
+        sup[key] = min(len(v) for v in images.values())
+    return sup
+
+
+def count_fragments(G, k, label="label", edge_label=None, support="sets"):
     """Count connected induced k-node fragments of digraph G.
 
     label: node attribute holding the node label.
     edge_label: edge attribute holding edge label (e.g. sign); None = all edges 1.
     Edge-label values must be nonzero integers. Returns (Counter{key: count}, label_list)
     where keys use integer codes into label_list.
+    support: "sets" = number of node sets (occurrences, may overlap); "mni" = minimum-image support,
+    the minimum over the fragment's node orbits of the number of distinct nodes taking that position
+    (one hub with many partners counts once).
     """
+    if support == "mni":
+        labs = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+        d = _prep(G, label, edge_label, labs)
+        return Counter(_support(_enumerate(d, k), d)), labs
+    if support != "sets":
+        raise ValueError('support must be "sets" or "mni"')
     nodes = list(G.nodes)
     idx = {u: i for i, u in enumerate(nodes)}
     label_list = sorted({G.nodes[u][label] for u in nodes}, key=str)
@@ -163,6 +202,52 @@ def randomized_reciprocal(G, swaps_per_edge=10, seed=None):
     H = nx.DiGraph()
     H.add_nodes_from(G.nodes(data=True))
     H.add_edges_from(eset)
+    return H
+
+
+def randomized_undirected(G, swaps_per_edge=10, seed=None, group=None, frozen=None):
+    """Null graph for undirected edges stored as mutual pairs (u -> v and v -> u, same attributes).
+
+    Degree-preserving double edge swaps {a, b}, {c, d} => {a, d}, {c, b} (or {a, c}, {b, d}), only between
+    edges of the same group(u, v, edge_data) (e.g. the edge label), so every node keeps its number of
+    partners per group. Self-loops and duplicate edges are rejected. Returns a DiGraph with both
+    directions of every edge and the edge's attributes. Every edge of G must be mutual.
+    frozen: optional set of edges (u, v) (either direction) that are never swapped (keep-features).
+    """
+    rng = np.random.default_rng(seed)
+    und = [(a, b) for a, b in G.edges if a < b] if all(isinstance(u, (int, np.integer)) for u in G) else None
+    if und is None:  # node ids not orderable as ints: order by position
+        pos = {u: i for i, u in enumerate(G.nodes)}
+        und = [(a, b) for a, b in G.edges if pos[a] < pos[b]]
+    for a, b in und:
+        if not G.has_edge(b, a):
+            raise ValueError(f"edge {a}->{b} is not mutual; randomized_undirected needs undirected edges")
+    attrs = [dict(G.edges[a, b]) for a, b in und]
+    gid = [group(a, b, G.edges[a, b]) if group else 0 for a, b in und]
+    if frozen:
+        fz = {frozenset(e) for e in frozen}
+        gid = [("__frozen__", i) if frozenset(e) in fz else g for i, (e, g) in enumerate(zip(und, gid))]
+    members = defaultdict(list)
+    for i, g in enumerate(gid):
+        members[g].append(i)
+    present = {frozenset(e) for e in und}
+    m = len(und)
+    for _ in range(swaps_per_edge * m):
+        i = int(rng.integers(m))
+        grp = members[gid[i]]
+        j = grp[int(rng.integers(len(grp)))]
+        (a, b), (c, d) = und[i], und[j]
+        if rng.random() < 0.5:
+            c, d = d, c
+        if len({a, b, c, d}) < 4 or frozenset((a, d)) in present or frozenset((c, b)) in present:
+            continue
+        present -= {frozenset((a, b)), frozenset((c, d))}
+        present |= {frozenset((a, d)), frozenset((c, b))}
+        und[i], und[j] = (a, d), (c, b)
+    H = nx.DiGraph()
+    H.add_nodes_from(G.nodes(data=True))
+    for (a, b), at in zip(und, attrs):
+        H.add_edge(a, b, **at); H.add_edge(b, a, **at)
     return H
 
 
@@ -375,7 +460,7 @@ def _score(o, e, pseudo, score, z_min):
 
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0,
-         score="ratio", z_min=None):
+         score="ratio", z_min=None, support="sets"):
     """Autoseed-style growth of enriched fragments.
 
     Level k0: all connected k0-node fragments are enumerated. At each level, score =
@@ -393,10 +478,11 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     n_null = len(null_graphs)
     res = {}
     for k in range(k0, k_max + 1):
-        obs = {key: len(s) for key, s in occ[0].items()}
+        cnt = (lambda o, d: _support(o, d)) if support == "mni" else (lambda o, d: {key: len(s) for key, s in o.items()})
+        obs = cnt(occ[0], data[0])
         exp = Counter()
-        for o in occ[1:]:
-            exp.update({key: len(s) for key, s in o.items()})
+        for o, d in zip(occ[1:], data[1:]):
+            exp.update(cnt(o, d))
         sc = {key: _score(c, exp.get(key, 0) / n_null, pseudo, score, z_min)
               for key, c in obs.items() if c >= min_count}
         sc = {key: v for key, v in sc.items() if v is not None}

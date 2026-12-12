@@ -39,7 +39,7 @@ class _Result(C.Structure):
 _L = C.CDLL(_lib)
 _P = np.ctypeslib.ndpointer
 _g = [C.c_int, _P(np.int64), _P(np.int32), _P(np.int64), _P(np.int32), _P(np.int8), _P(np.uint16)]
-_L.esu_count.argtypes = _g + [C.c_int, _P(np.uint8), C.c_int64, C.c_int64, C.c_int, C.c_int]
+_L.esu_count.argtypes = _g + [C.c_int, _P(np.uint8), C.c_int64, C.c_int64, C.c_int, C.c_int, C.c_int]
 _L.esu_count.restype = C.POINTER(_Result)
 _L.esu_collect.argtypes = _g + [C.c_int, _P(np.uint8), C.c_int64, C.c_int]
 _L.esu_collect.restype = C.POINTER(_Result)
@@ -48,6 +48,11 @@ _L.extend_rows.restype = C.POINTER(_Result)
 _L.raw_keys.argtypes = [C.c_int, _P(np.int64), _P(np.int32), _P(np.int8), _P(np.uint16), _P(np.int32),
                         C.c_int64, C.c_int, _P(np.uint8), C.c_int]
 _L.free_result.argtypes = [C.POINTER(_Result)]
+_ex = _g + [_P(np.int32), C.c_int64, C.c_int, _P(np.uint8), C.c_int64, _P(np.uint8), C.c_int64]
+_L.extend_count.argtypes = _ex + [C.c_int64, C.c_int, C.c_int]
+_L.extend_count.restype = C.POINTER(_Result)
+_L.extend_collect.argtypes = _ex + [C.c_int]
+_L.extend_collect.restype = C.POINTER(_Result)
 _L.canon_many.argtypes = [C.c_int, C.c_int, _P(np.uint16), _P(np.int8), _P(np.uint8)]
 
 
@@ -94,14 +99,23 @@ def _sorted_keys(keys, kl):
     return (np.frombuffer(b"".join(keys), np.uint8).copy() if keys else np.zeros(kl, np.uint8)), len(keys)
 
 
-def _count(g, k, allowed=None, min_count=1, threads=0, n_parts=1):
+_SUPPORT = {"sets": 0, "mni": 1}
+
+
+def _support_code(support):
+    if support not in _SUPPORT:
+        raise ValueError('support must be "sets" or "mni"')
+    return _SUPPORT[support]
+
+
+def _count(g, k, allowed=None, min_count=1, threads=0, n_parts=1, support="sets"):
     """{canonical key bytes: count} (only allowed keys if given; count >= min_count).
     n_parts > 1: exact hash-partitioned passes to bound memory."""
     kl = 2 * k + k * k
     al, na = _sorted_keys(allowed, kl) if allowed is not None else (np.zeros(kl, np.uint8), 0)
     if allowed is not None and na == 0:
         return {}
-    r = _L.esu_count(*g.args(), k, al, na, min_count, n_parts, threads)
+    r = _L.esu_count(*g.args(), k, al, na, min_count, n_parts, _support_code(support), threads)
     try:
         m = r.contents.m
         keys = np.ctypeslib.as_array(r.contents.keys, (m * kl,)).tobytes() if m else b""
@@ -117,6 +131,28 @@ def _rows(r):
         return np.ctypeslib.as_array(r.contents.rows, (m * k,)).reshape(m, k).copy() if m else np.zeros((0, k), np.int32)
     finally:
         _L.free_result(r)
+
+
+def _ext(fn, g, rows, k, seed_keys, n_seed, allowed, n_allowed, min_count=None, threads=0, support="sets"):
+    """Call extend_count (min_count given: returns {key bytes: count}) or extend_collect (returns rows)."""
+    rows = np.ascontiguousarray(rows, np.int32)
+    k2 = k + 1; kl2 = 2 * k2 + k2 * k2
+    if not len(rows):
+        return {} if fn is _L.extend_count else np.zeros((0, k2), np.int32)
+    if allowed is None:
+        allowed, n_allowed = np.zeros(kl2, np.uint8), 0
+    if fn is _L.extend_collect:
+        if n_allowed == 0:
+            return np.zeros((0, k2), np.int32)
+        return _rows(fn(*g.args(), rows, len(rows), k, seed_keys, n_seed, allowed, n_allowed, threads))
+    r = fn(*g.args(), rows, len(rows), k, seed_keys, n_seed, allowed, n_allowed, min_count, _support_code(support), threads)
+    try:
+        m = r.contents.m
+        keys = np.ctypeslib.as_array(r.contents.keys, (m * kl2,)).tobytes() if m else b""
+        cnt = np.ctypeslib.as_array(r.contents.counts, (m,)).copy() if m else np.zeros(0, np.int64)
+    finally:
+        _L.free_result(r)
+    return {keys[i * kl2:(i + 1) * kl2]: int(cnt[i]) for i in range(m)}
 
 
 def _keys_of_rows(g, rows, threads):
@@ -148,26 +184,27 @@ def canonical_c(labels, A):
     return _decode(out.tobytes(), k)
 
 
-def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1, n_parts=1):
-    """Same as graph_motifs.count_fragments (identical keys and counts); optionally
-    only fragments with count >= min_count. n_parts > 1 lowers memory (exact)."""
+def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1, n_parts=1, support="sets"):
+    """Same as graph_motifs.count_fragments (identical keys and counts, support "sets" or "mni");
+    optionally only fragments with count >= min_count. n_parts > 1 lowers memory (exact)."""
     _check_k(k)
     label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
     g = _Graph(G, label, edge_label, label_list)
-    return Counter({_decode(b, k): c for b, c in _count(g, k, None, min_count, threads, n_parts).items()}), label_list
+    return Counter({_decode(b, k): c for b, c in _count(g, k, None, min_count, threads, n_parts, support).items()}), label_list
 
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0, threads=0,
-         n_parts=1, score="ratio", z_min=None):
+         n_parts=1, score="ratio", z_min=None, support="sets"):
     """Same as graph_motifs.grow (identical results). Data fragments below min_count and
-    null fragments absent from the data are never transferred to Python."""
+    null fragments absent from the data are never transferred to Python. Extensions are counted in C
+    without being stored; only occurrences of the current seeds are kept (memory-bounded)."""
     _check_k(k0); _check_k(k_max)
     label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
     gs = [_Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     n_null = len(null_graphs)
-    obs = _count(gs[0], k0, None, min_count, threads, n_parts)
-    counts = [obs] + [_count(g, k0, list(obs), 1, threads) for g in gs[1:]]
-    occ = None
+    obs = _count(gs[0], k0, None, min_count, threads, n_parts, support)
+    counts = [obs] + [_count(g, k0, list(obs), 1, threads, 1, support) for g in gs[1:]]
+    prev = None
     res = {}
     for k in range(k0, k_max + 1):
         obs = counts[0]
@@ -183,18 +220,20 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
         if k == k_max or not maxima:
             break
         seeds = [enc[key] for key, _ in maxima]
-        if occ is None:  # level k0: collect seed occurrences
-            al, na = _sorted_keys(seeds, 2 * k + k * k)
-            occ = [_group_rows(g, _rows(_L.esu_collect(*g.args(), k, al, na, threads)), threads) for g in gs]
-        new_occ = []
-        for g, o in zip(gs, occ):
-            rows = [o[b] for b in seeds if b in o]
-            rows = np.ascontiguousarray(np.concatenate(rows), np.int32) if rows else np.zeros((0, k), np.int32)
-            ext = _rows(_L.extend_rows(g.n, g.nptr, g.nidx, rows, len(rows), k, threads)) if len(rows) \
-                else np.zeros((0, k + 1), np.int32)
-            new_occ.append(_group_rows(g, ext, threads))
-        occ = new_occ
-        counts = [{b: len(r) for b, r in o.items()} for o in occ]
+        kl = 2 * k + k * k
+        sk, ns = _sorted_keys(seeds, kl)
+        if prev is None:  # level k0: occurrences of the seeds by enumeration
+            seed_rows = [_rows(_L.esu_collect(*g.args(), k, sk, ns, threads)) for g in gs]
+        else:             # occurrences of the seeds among the extensions of the previous seeds
+            p_rows, p_k, p_sk, p_ns = prev
+            seed_rows = [_ext(_L.extend_collect, g, r, p_k, p_sk, p_ns, sk, ns, threads=threads)
+                         for g, r in zip(gs, p_rows)]
+        # (k+1)-node extensions, counted without storing them
+        c0 = _ext(_L.extend_count, gs[0], seed_rows[0], k, sk, ns, None, 0, min_count, threads, support)
+        al = list(c0)
+        counts = [c0] + [(_ext(_L.extend_count, g, r, k, sk, ns, *_sorted_keys(al, 2 * (k + 1) + (k + 1) ** 2), 1, threads, support)
+                          if al else {}) for g, r in zip(gs[1:], seed_rows[1:])]
+        prev = (seed_rows, k, sk, ns)
     return res, label_list
 
 

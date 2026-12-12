@@ -1,9 +1,9 @@
 # autoseed_graph
 
 **An experimental generalisation of Autoseed (Nitta et al. 2015, eLife) from DNA sequences to
-grids and graphs.** It may be useful for mining labelled graphs such as connectomes, but it is
-research code: the definitions below are design choices that are still being evaluated, and
-results depend strongly on the null model.
+grids and graphs.** It may be useful for mining labelled graphs such as TF-TF interaction
+networks, gene regulatory networks and connectomes, but it is research code: the definitions below
+are design choices that are still being evaluated, and results depend strongly on the null model.
 
 Lab-internal; licensing to be decided.
 
@@ -20,29 +20,32 @@ autoseed_graph keeps that rule and changes what a "k-mer" is:
 |---|---|---|
 | sequence (Autoseed) | k-mer | one substitution, or a shift by one base |
 | d-dimensional grid (`kmer_nd`) | a patch of any shape (boolean mask) | one cell changed, or a one-cell shift along any axis |
-| labelled directed graph (`graph_motifs`) | a connected k-node subgraph with node labels and edge labels (e.g. sign) | one node relabelled, or one node removed and another added (remaining part stays connected) |
+| labelled graph (`graph_motifs`) | a connected k-node subgraph with node labels (e.g. TF family) and edge labels (e.g. sign, orientation) | one node relabelled, or one node removed and another added (remaining part stays connected) |
 
 On a sequence (a directed path) the graph rule gives exactly the Huddinge distance-1
-neighbourhood; the tests check this against the grid code.
+neighbourhood; the tests check this against the grid code. Graphs may be directed, undirected
+(each edge stored in both directions) or both, and edge direction is part of a fragment's identity.
 
 Around this core:
 
 - **Growing** (`grow`): local maxima at k nodes are extended by one node at a time, re-scored, and
   the local maxima at k+1 kept, like extending a seed. Counts are exact; at k > k0 the maxima are
-  taken among the grown candidates only (greedy).
+  taken among the grown candidates only (greedy). Extensions are counted without being stored.
+- **Counting** (`support=`): `"sets"` counts node sets, which overlap: a hub with 1,000 targets gives
+  about 500,000 fan-out sets. `"mni"` (minimum-image support) counts the smallest number of distinct
+  nodes filling any one position of the fragment (positions that are symmetric count as one), so
+  that hub counts once.
 - **Scores** against null graphs: `score="ratio"`, (obs + 1)/(exp + 1), or `score="excess"`,
-  obs - exp, with an optional `z_min` on (obs - exp)/sqrt(exp + 1), as in motifscan's seed
-  extension. Use excess when nulls give expected counts near zero.
-- **Null models**:
-  - `randomized(G, group=, frozen=)`: degree-preserving edge swaps (Maslov & Sneppen 2002), only
-    within groups such as (source type, target type, sign, spatial bin of target).
-  - `frozen`: edges that never move. Freezing all occurrences of motifs found so far gives the
-    graph version of motifscan's *keep-features* control: the next round finds motifs given the
-    previous ones.
-  - `randomized_reciprocal(G)`: also keeps each node's number of mutual partners.
-  - `permuted_labels(G, tol=, stratum=)`: the same wiring with labels swapped between nodes (within
-    strata) while the type-to-type edge table stays within `tol`. Keeping it exactly (`tol=0`)
-    usually allows no swaps at all.
+  obs - exp; optional `z_min` on (obs - exp)/sqrt(exp + 1).
+- **Null models** (all keep every node's degree):
+  - `randomized(G, group=, frozen=)`: directed edge swaps (Maslov & Sneppen 2002), only within
+    groups such as (edge label) or (source type, target type, sign, spatial bin).
+  - `randomized_undirected(G, group=, frozen=)`: the same for undirected edges.
+  - `randomized_reciprocal(G)`: directed, also keeps each node's number of mutual partners.
+  - `permuted_labels(G, tol=, stratum=)`: the same wiring with node labels swapped (within strata)
+    while the type-to-type edge table stays within `tol`.
+  - `frozen` edges never move. Freezing all occurrences of the motifs found so far gives the graph
+    version of motifscan's *keep-features* control: the next round finds motifs given the previous ones.
 
 Sequence-motif tools from the same line of work: [motifscan](https://github.com/jutaipal/motifscan).
 
@@ -56,8 +59,8 @@ For the examples and tests, clone the repository:
 
 ```bash
 git clone https://github.com/jutaipal/autoseed_graph && cd autoseed_graph
-pip install ".[test,examples]"     # + pytest, pandas, pyarrow, scipy
-cd tests && python -m pytest -q    # about 1 minute
+pip install ".[test,examples]"     # + pytest, pandas, pyarrow, scipy, pyjaspar
+cd tests && python -m pytest -q    # about 1.5 minutes
 ```
 
 The C core (`autoseed_graph.fastmotifs`) is built at install time with OpenMP if available,
@@ -65,7 +68,50 @@ otherwise serially (same results). If no C compiler works, the package still ins
 `autoseed_graph.fastmotifs` is `None`; the pure-Python `autoseed_graph.graph_motifs` has the same
 functions, only slower. Tested on Linux; a CI workflow for Linux and macOS is included.
 
-## Quick start
+## Mining your own graph, e.g. TF-TF interactions
+
+`examples/mine_graph.py` takes two CSV files:
+
+```
+nodes.csv                      edges.csv
+id,label                       source,target,orientation
+TFAP2A,AP-2                    TFAP2A,SOX2,HT
+SOX2,HMG                       SOX2,ETV1,HH
+...                            ...
+```
+
+Node labels are what motifs are made of (e.g. TF family or structural class). The optional edge
+label (any column, any values, at most 127 distinct) can carry interaction type, orientation,
+spacing class or sign. Each pair of nodes holds one edge per direction; combine several properties
+of one interaction into a single label value.
+
+```bash
+python examples/mine_graph.py --nodes nodes.csv --edges edges.csv --edge-label orientation \
+    --undirected --k-max 4 --n-null 50 --support mni --score ratio --min-count 10 --z-min 3 \
+    --rounds 3 --out tftf_motifs.csv
+```
+
+Output: one row per local maximum with round, size k, observed and expected support, ratio, z and
+the motif, e.g. `A=Homeo B=bHLH C=bZIP | A-[HT]-B A-[HH]-C B-[HT]-C`. Letters are the motif's
+nodes; `-[x]-` is an undirected edge with label x, `-[x]->` a directed one.
+
+On a synthetic undirected graph (600 TFs in 8 families, 1,500 random interactions of 3 orientation
+types, plus 25 planted bHLH-bZIP-Homeo triangles with fixed orientations), the planted triangle is
+the top motif with its exact orientations (25 distinct instances, 0 expected). The tests run the
+script on planted directed and undirected graphs.
+
+### Choosing settings
+
+| choice | recommendation |
+|---|---|
+| node labels | families or classes with enough members; with only two or three labels (e.g. TF / gene) the space of fragments is small, almost every fragment neighbours every other, and local-maximum filtering keeps only the single best one |
+| `--support` | `mni` for networks with hubs (most biological networks); `sets` counts overlapping node sets |
+| `--score` | `ratio` finds rare, strongly enriched motifs (good for regulatory networks); `excess` favours abundant ones and can pick ubiquitous fan-outs |
+| `--min-count`, `--n-null` | small counts are noisy: with 20 nulls, motifs with 5-9 instances pass z >= 3 by chance in random graphs; use more nulls (50+) and a higher minimum |
+| `--rounds` | keep-features rounds: each round freezes the occurrences of the motifs found so far, so motifs that were neighbours of a stronger motif can appear |
+| null model | degree-preserving within edge-label groups by default; `--null reciprocal` (directed, no edge labels) keeps mutual pairs, which matters when mutual regulation is common |
+
+From Python:
 
 ```python
 import networkx as nx
@@ -73,124 +119,178 @@ import autoseed_graph as ag
 from autoseed_graph import fastmotifs as fm   # C core, same results as ag.graph_motifs
 
 # G: networkx DiGraph, node attribute "label", optional integer edge attribute (here "sign")
-nulls = [ag.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(10)]
-res, labels = fm.grow(G, nulls, 3, 5, edge_label="sign", min_count=5, score="excess", z_min=3)
+nulls = [ag.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(50)]
+res, labels = fm.grow(G, nulls, 3, 4, edge_label="sign", min_count=10, score="ratio", z_min=3,
+                      support="mni")
 for key, score, observed, expected in res[3]:
     node_labels, A = ag.fragment_arrays(key)   # label codes (index into labels), A[i, j] = edge i -> j
 ```
 
-With 30 feed-forward loops A -> B -> C, A -> C planted in a random 400-node graph, the top
-3-node local maximum is that loop (observed 33, expected 2.0).
-
 Grid version: `ag.kmer_nd.count_patches(arrays, shape, mask=...)` and
 `ag.kmer_nd.local_maxima(counts, shape, mask=...)`.
 
-## Connectome examples (`examples/`)
+## Gene regulatory network examples (`examples/`)
 
-### 1. Trained networks with a known answer
+### *E. coli* K-12, RegulonDB (validation)
 
-`ann_motifs.py`: 60 small multilayer networks (4-8-4-1, pruned) trained on
-y = (a XOR b) AND (c OR d); all 60 still solve the task after pruning. Inputs are labelled a-d,
-hidden units by layer, edges by weight sign; nulls swap edges within (layer pair, sign).
-
-Growing 3-node seeds to 6 nodes recovers the XOR circuit: a and b each drive two first-layer
-units with opposite signs, both units feed one second-layer unit, and that unit inhibits the
-output (12 occurrences, about 0 expected). The OR part appears as c, d -> a shared unit. The
-networks also mix a or b with c or d in the first layer (50 units per pair), and the method
-reports that mixing as separate maxima. `python examples/ann_motifs.py 60 6` (about 15 s).
-
-### 2. *C. elegans* (Cook et al. 2019)
-
-Data: [Netzschleuder `celegans_2019`](https://networks.skewed.de/net/celegans_2019),
-network `hermaphrodite_chemical` (or `_corrected`), CSV format; unzip into a folder with
-`nodes.csv` and `edges.csv`.
-
-**Edge direction:** in this CSV the edges run post- to pre-synaptic (all 808 muscle-motor-neuron
-edges go muscle -> motor neuron, and ASH-AVA appears only as AVA -> ASH). The example reverses
-them on load. Check this for any version you download.
-
-Nodes are labelled with neuron classes derived from cell names (`celegans_classes.py`: AVAL/AVAR
--> AVA, SMDDL -> SMD, RMED/RMEV -> RME; muscles and other cells by type; 122 classes). Nulls keep
-every cell's in/out degree and its number of mutual partners (`randomized_reciprocal`).
+Data: RegulonDB 14.5.1, file `NetworkRegulatorGene` (regulator, target gene, effect +/-/dual,
+confidence), fetched from the RegulonDB web service (free for academic/noncommercial use):
 
 ```bash
-python examples/run_celegans_grow.py <folder> 3 5 20 4   # k 3..5, 20 nulls, min count 4; about 10 s
+curl -s -X POST https://regulondb.ccg.unam.mx/graphql -H "Content-Type: application/json" \
+  -d '{"query":"query { getDataOfFile(fileName: \"NetworkRegulatorGene\") { content } }"}' \
+  | python -c "import json,sys; print(json.load(sys.stdin)['data']['getDataOfFile']['content'])" \
+  > NetworkRegulatorGene.tsv
+python examples/ecoli_build.py NetworkRegulatorGene.tsv ecoli      # TF regulators only
+python examples/mine_graph.py --nodes ecoli_nodes.csv --node-id gene --edges ecoli_edges.csv \
+    --edge-label sign --k-max 4 --n-null 20 --support mni --score ratio --min-count 10 --z-min 3 \
+    --rounds 4 --out ecoli_motifs.csv                               # about 1 min
 ```
 
-The top local maxima are textbook circuits, found without supervision:
+2,753 genes (241 TFs), 6,398 signed edges; nodes labelled TF or gene; 145 autoregulatory edges are
+removed (self-loops are not modelled). Results:
 
-| motif | observed | expected |
-|---|---|---|
-| AVA -> DA, VA (backward-locomotion command interneuron to A-type motor neurons) | 159 | 1.0 |
-| PVC -> DB, VB (forward-locomotion command interneuron to B-type motor neurons) | 50 | 0.15 |
-| VA ⇄ VD -> body-wall muscle | 77 | 0 |
-| IL1 -> RMD -> muscle, IL2 -> RME -> muscle, OLL -> SMD -> muscle (head circuits) | 73-118 | 1-3 |
+- Round 1: the coherent type-1 feed-forward loop (A+>B, A+>C, B+>C): 38 distinct instances, 20.5
+  expected; at 4 nodes it grows into the multi-output feed-forward loop (A and B activating two shared
+  targets), 32 vs 10.8.
+- Round 2: the incoherent type-1 loop (B activates A and C, A represses C), 26 vs 14.9.
+- Rounds 3-4: the other coherent sign combinations of the loop.
+- Unsigned, against nulls that keep mutual pairs, the feed-forward loop is 2.0x enriched (2,055 vs
+  1,044 node sets), the classic result of Shen-Orr et al. 2002.
 
-Caveats: expected counts near zero mean that this null does not keep which classes connect to
-which, so known class-to-class links count as enriched; and growth mostly adds further targets to
-a hub (AVA -> AS, DA, DA, VA at 5 nodes, 2,884 overlapping occurrences).
+### Human, CollecTRI
 
-### 3. *Drosophila* optic lobe, FlyWire v783
+Data: CollecTRI (Mueller-Dott et al. 2023), 42,990 signed TF-gene interactions for 1,185 TFs
+(here a Zenodo export, record 19656135, `collectri_human_20260418.tsv`; the current version is
+distributed through decoupler/OmniPath). TFs are labelled by structural class from JASPAR 2026
+(`pyjaspar`); half of the edges carry CollecTRI's default activation sign, which gets its own label.
 
-Data, into one folder (set `FLYWIRE_DATA` to it):
+```bash
+python examples/grn_build.py collectri_human_20260418.tsv collectri
+python examples/grn_motifs.py collectri 4 10 3 collectri_motifs.csv 3 ratio plain mni   # about 4 min
+```
 
-- `proofread_connections_783.feather` (852 MB) from [Zenodo record 10676866](https://zenodo.org/records/10676866)
-  (Dorkenwald et al. 2024; neurotransmitter predictions Eckstein et al. 2024);
-- the annotation repository [flyconnectome/flywire_annotations](https://github.com/flyconnectome/flywire_annotations)
-  cloned as `ann/` (Schlegel et al. 2024), for cell types, side, position and neurotransmitter.
+With minimum-image support the top motifs are mutual regulation between two TFs of the same
+structural class plus a shared target (Homeo, C2H2 zinc finger, bZIP, bHLH): 10-23 distinct instances,
+3-15x enriched. This could reflect paralogous TFs regulating each other, or curation bias: literature
+curation favours well-studied TFs. The feed-forward loop is only weakly enriched here (1.1x).
+
+## Connectome examples (`examples/`)
+
+### Trained networks with a known answer
+
+`ann_motifs.py`: 60 small multilayer networks (4-8-4-1, pruned) trained on
+y = (a XOR b) AND (c OR d). Inputs are labelled a-d, hidden units by layer, edges by weight sign;
+nulls swap edges within (layer pair, sign). Growing 3-node seeds to 6 nodes recovers the XOR
+circuit: a and b each drive two first-layer units with opposite signs, both units feed one
+second-layer unit, and that unit inhibits the output (12 occurrences, about 0 expected).
+`python examples/ann_motifs.py 60 6` (about 15 s).
+
+### *C. elegans* (Cook et al. 2019)
+
+Data: [Netzschleuder `celegans_2019`](https://networks.skewed.de/net/celegans_2019), network
+`hermaphrodite_chemical` (or `_corrected`), CSV. **In this CSV the edges run post- to
+pre-synaptic** (all 808 muscle-motor-neuron edges go muscle -> motor neuron); the example reverses
+them. Nodes are labelled by neuron class from cell names (`celegans_classes.py`, 122 classes); nulls
+keep in/out degree and mutual partners.
+
+```bash
+python examples/run_celegans_grow.py <folder> 3 5 20 4        # node sets; about 5 s
+python examples/run_celegans_grow.py <folder> 3 5 20 4 mni    # minimum-image support
+```
+
+- Counting node sets, the top maxima are the command circuits: AVA -> DA, VA (159 vs 1.0), PVC -> DB,
+  VB (50 vs 0.15), and head circuits IL1 -> RMD -> muscle, IL2 -> RME -> muscle.
+- With minimum-image support, the repeated ventral-cord unit VA ⇄ VD -> body-wall muscle comes first
+  (12 distinct VA-VD pairs) and grows to 5 nodes; AVA, a single left/right pair, drops out.
+
+### *Drosophila* optic lobe connectivity, FlyWire v783
+
+Data, into one folder (set `FLYWIRE_DATA`): `proofread_connections_783.feather` (852 MB) from
+[Zenodo record 10676866](https://zenodo.org/records/10676866) (Dorkenwald et al. 2024; neurotransmitters
+Eckstein et al. 2024), and [flyconnectome/flywire_annotations](https://github.com/flyconnectome/flywire_annotations)
+cloned as `ann/` (Schlegel et al. 2024).
 
 ```bash
 export FLYWIRE_DATA=/path/to/folder
-python examples/fly_build.py 600 5 right     # columnar types (>= 600 cells per side), edges >= 5 synapses
-python examples/fly_build.py 600 5 left      # then keep the same 30 types on both sides
-python examples/fly_nulls.py spatial 45 6 5 10 right.csv 15 right   # about 1 min per round
-python examples/fly_nulls.py spatial 45 6 5 10 left.csv 15 left
-python examples/fly_compare.py right.csv left.csv
+python examples/fly_build.py 600 5 right      # 30 columnar types, edges >= 5 synapses
+python examples/fly_nulls.py spatial 45 6 5 10 right.csv 15 right       # node sets, 15 rounds
+python examples/fly_nulls.py spatial 45 6 5 10 right_mni.csv 1 right mni
+python examples/fly_compare.py right.csv left.csv                        # after the same for left
 ```
 
-The right lobe network has 30 columnar cell types, 22,799 neurons and 120,669 connections; edge
-sign follows each type's usual neurotransmitter (acetylcholine +, GABA and glutamate -). Nulls
-swap a neuron's partner only for another neuron of the same type in the same 45 µm bin, and each
-keep-features round freezes all occurrences of the motifs found so far.
+22,799 neurons, 120,669 connections; edge sign from each type's usual neurotransmitter. Nulls swap
+a neuron's partner only for a same-type neuron in the same 45 µm bin; keep-features rounds freeze
+the motifs found so far.
 
-Results (15 rounds per side, fragments of 3-5 neurons, z >= 10):
+- Left and right lobes replicate: 70 % of 3-neuron, 54 % of 4-neuron and 44 % of 5-neuron maxima are
+  found on both sides (15 rounds each).
+- Mi1 and Tm3 converging on each T4 subtype appear in rounds 2-7 on both sides; with minimum-image
+  support, L1 ⇄ Mi1 -> T4c comes in round 1, in 714 of the 796 columns. Tm9 -> T5 appears for all four
+  T5 subtypes.
+- It does not converge (new motifs keep passing z >= 10), because the spatial null mixes neighbouring
+  columns and so leaves almost every within-column triad enriched.
 
-| size | right | left | found on both sides |
-|---|---|---|---|
-| 3 neurons | 115 | 101 | 89 (70 %) |
-| 4 neurons | 104 | 91 | 68 (54 %) |
-| 5 neurons | 98 | 88 | 57 (44 %) |
+### Where inputs land on T4 / T5 dendrites (geometry)
 
-- Round 1 gives within-column units such as L1 ⇄ Mi1 -> T2a, C3 ⇄ L5 -> Tm3 and Tm9 -> T5.
-- Rounds 2-7 give Mi1 and Tm3 converging on each of the four T4 subtypes, on both sides; Mi9,
-  Mi4 and C3 -> T4 appear later (rounds 13-14) and more weakly.
-- It does **not** converge: 6-12 new motifs per round still pass z >= 10 after 15 rounds, because
-  a spatial null that mixes neighbouring columns leaves almost every within-column triad
-  enriched. A null that keeps column identity is the next step.
+`fly_columns.py` assigns columnar cells to the 796 columns (Mi1 columns and hexagonal coordinates
+from [OpticLobe.jl](https://github.com/hsseung/OpticLobe.jl), `data/`), `fly_synapses.py` streams the
+9.5 GB `flywire_synapses_783.feather` (Zenodo 10676866) and keeps the 2.44 million synapses among
+these cells, and `fly_geometry.py` measures, for every T4 / T5 cell, where each input's synapses lie
+relative to the dendrite centre, in column units.
 
-The label-permutation null (`fly_nulls.py labels ...`) gives realistic expected counts, but its
-excess (10-20 %) is about the size of the type-table drift it allows, so it is not conclusive.
+```bash
+python examples/fly_columns.py OpticLobe.jl/data
+python examples/fly_synapses.py
+python examples/fly_geometry.py
+```
+
+Mean offset (columns; 95 % intervals about ±0.02-0.05) along each subtype's axis, about 2,900 T4 cells:
+
+| | Mi4 / C3 | Mi1 / Tm3 | Mi9 | same-subtype T4 |
+|---|---|---|---|---|
+| T4a (horizontal) | -0.6 | ~0 | +0.4 | +0.4 |
+| T4b (horizontal) | +0.6 | ~0 | -0.4 | -0.35 |
+| T4c (vertical) | +0.9 | ~0 | -0.5 | -0.65 |
+| T4d (vertical) | -1.0 | ~0 | +0.6 | +0.7 |
+
+This reproduces, over thousands of cells, the arrangement reported from a seven-column
+reconstruction (Takemura et al. 2017): Mi1 and Tm3 central, Mi9 and other T4 cells on one side, Mi4
+and C3 on the other. T5 shows the same with Tm9 on one side and Tm1/Tm2 toward the other.
 
 ## Limits
 
-- Fragment size: at most 10 nodes in the C core; enumeration cost grows quickly (all 5-node
+- Fragment size: at most 10 nodes in the C core; full enumeration grows quickly (all 5-node
   subgraphs of *C. elegans* are about 90 million). Use `grow` from small seeds.
-- Edge labels: nonzero integers in -128..127. Node labels: at most 65,535 distinct values.
+- Edge labels: nonzero integers in -128..127 (`mine_graph.py` codes any values as 1..127). Node
+  labels: at most 65,535 distinct values. Self-loops (autoregulation) are ignored.
 - Null graph construction is pure Python (several seconds per null on 100,000 edges).
-- Local maxima above the starting size are greedy (among grown candidates); `permuted_labels` and
-  the graph neighbour rule are new definitions without an established benchmark.
+- With `support="sets"` (the default in the Python API), a motif built around one hub or one hub
+  pair can have a huge count from a single instance; use `support="mni"`.
+- Local maxima above the starting size are greedy (among grown candidates); `permuted_labels`, the
+  graph neighbour rule and minimum-image scoring with these nulls have no established benchmark.
 
 ## References
 
 - Nitta KR, Jolma A, Yin Y, et al. (2015) Conservation of transcription factor binding specificities
   across 600 million years of bilateria evolution. eLife.
+- Shen-Orr SS, Milo R, Mangan S, Alon U (2002) Network motifs in the transcriptional regulation network
+  of *Escherichia coli*. Nature Genetics 31:64-68.
 - Milo R, et al. (2002) Network motifs: simple building blocks of complex networks. Science 298:824-827.
+- Mangan S, Alon U (2003) Structure and function of the feed-forward loop network motif. PNAS 100:11980-11985.
 - Maslov S, Sneppen K (2002) Specificity and stability in topology of protein networks. Science 296:910-913.
 - Wernicke S (2006) Efficient detection of network motifs. IEEE/ACM Trans Comput Biol Bioinform 3:347-359.
+- Mueller-Dott S, et al. (2023) Expanding the coverage of regulons from high-confidence prior knowledge
+  for accurate estimation of transcription factor activities. Nucleic Acids Research.
+- RegulonDB v12.0: a comprehensive resource of transcriptional regulation in *E. coli* K-12 (2024).
+  Nucleic Acids Research.
 - Cook SJ, et al. (2019) Whole-animal connectomes of both *Caenorhabditis elegans* sexes. Nature 571:63-71.
 - Dorkenwald S, et al. (2024) Neuronal wiring diagram of an adult brain. Nature.
 - Schlegel P, et al. (2024) Whole-brain annotation and multi-connectome cell typing of *Drosophila*. Nature 634:139-152.
 - Eckstein N, Bates AS, et al. (2024) Neurotransmitter classification from electron microscopy images
   at synaptic sites in *Drosophila melanogaster*. Cell.
+- Takemura S, et al. (2017) The comprehensive connectome of a neural substrate for 'ON' motion
+  detection in *Drosophila*. eLife.
 
-Follow the data providers' terms when using the connectome data.
+Follow the data providers' terms (RegulonDB, CollecTRI and its sources, FlyWire, Netzschleuder)
+when using their data.

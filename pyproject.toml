@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoseed_graph"
-version = "0.1.0"
-description = "Experimental generalisation of Autoseed local-maximum motif discovery (Nitta et al. 2015) from sequences to grids and labelled graphs"
+version = "0.1.2"
+description = "Experimental generalisation of Autoseed local-maximum motif discovery (Nitta et al. 2015) from sequences to grids and labelled graphs (TF-TF, regulatory, connectome)"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.21", "networkx>=2.8"]
@@ -20,7 +20,7 @@ classifiers = [
 
 [project.optional-dependencies]
 test = ["pytest"]
-examples = ["pandas", "pyarrow", "scipy"]
+examples = ["pandas", "pyarrow", "scipy", "pyjaspar"]
 
 [project.urls]
 "Sequence motif tools (motifscan)" = "https://github.com/jutaipal/motifscan"

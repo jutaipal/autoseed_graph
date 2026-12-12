@@ -1,5 +1,29 @@
 # Changes
 
+## v0.1.2 (2026-12-12)
+
+- `support="mni"` in `count_fragments` and `grow` (C and Python): minimum-image support, the minimum over
+  a fragment's node orbits (positions equivalent under its automorphisms) of the number of distinct nodes
+  taking that position. A hub or hub pair with many partners counts once instead of once per node set.
+  C (orbits from the canonical form) = Python reference (brute-force orbits); tests in `check_mni.py`.
+- Examples take a support argument (`grn_motifs.py`, `run_celegans_grow.py`, `fly_nulls.py`).
+- `examples/mine_graph.py`: mine any labelled graph from two CSV files (nodes with labels; edges with an
+  optional edge label such as orientation, spacing class or sign), directed or `--undirected`, with
+  keep-features rounds. Tests run it on planted directed and undirected graphs.
+- `randomized_undirected`: degree-preserving null for undirected edges, swaps within edge-label groups,
+  optional frozen edges.
+- README rewritten: mining your own graph (TF-TF), settings guide, gene regulatory (E. coli RegulonDB,
+  human CollecTRI) and connectome examples with results.
+
+## v0.1.1 (2026-12-12)
+
+- `fastmotifs.grow`: memory-bounded. Extensions are counted in C without being stored (each (k+1)-node
+  set is counted once, from its smallest seed occurrence); only occurrences of the current seeds are kept.
+  Same results as before (tests: C = Python up to 6 nodes; connectome examples unchanged). Human CollecTRI
+  growth to 4 nodes: 0.36 GB peak, previously out of memory.
+- Examples: `ecoli_build.py` (RegulonDB), `grn_build.py` / `grn_motifs.py` (CollecTRI, E. coli),
+  `fly_columns.py`, `fly_synapses.py`, `fly_geometry.py` (T4/T5 input geometry).
+
 ## v0.1.0 (2026-12-10)
 
 First release, experimental.
