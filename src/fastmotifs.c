@@ -576,6 +576,130 @@ result_t *extend_collect(int n, const int64_t *nptr, const int32_t *nidx, const 
     return extend_run(&g, rows, nrows, k, seed_keys, n_seed, allowed, n_allowed, 1, 1, 0, nthreads);
 }
 
+/* ---------------------------------------------------------------- null graphs
+ * Degree-preserving swaps, same rules as graph_motifs.randomized / randomized_undirected /
+ * randomized_reciprocal (Python), with xoshiro256** random numbers (different streams from numpy).
+ * Edge set: open-addressing hash set of 64-bit keys with backward-shift deletion. */
+typedef struct { uint64_t s[4]; } rng_t;
+static uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+static uint64_t splitmix(uint64_t *x) { uint64_t z = (*x += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }
+static void rng_seed(rng_t *r, uint64_t seed) { for (int i = 0; i < 4; i++) r->s[i] = splitmix(&seed); }
+static uint64_t rng_next(rng_t *r) {
+    uint64_t *s = r->s, res = rotl(s[1] * 5, 7) * 9, t = s[1] << 17;
+    s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3]; s[2] ^= t; s[3] = rotl(s[3], 45);
+    return res;
+}
+static uint64_t rng_below(rng_t *r, uint64_t n) { return (uint64_t)(((unsigned __int128)rng_next(r) * n) >> 64); }
+
+typedef struct { uint64_t *k; uint8_t *u; uint64_t cap; } eset_t;
+static uint64_t mix64(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; return x ^ (x >> 33); }
+static void es_init(eset_t *e, int64_t m) { e->cap = 1024; while (e->cap < (uint64_t)(4 * m + 16)) e->cap <<= 1; e->k = malloc(e->cap * 8); e->u = calloc(e->cap, 1); }
+static void es_free(eset_t *e) { free(e->k); free(e->u); }
+static int es_has(const eset_t *e, uint64_t key) {
+    uint64_t i = mix64(key) & (e->cap - 1);
+    while (e->u[i]) { if (e->k[i] == key) return 1; i = (i + 1) & (e->cap - 1); }
+    return 0;
+}
+static void es_add(eset_t *e, uint64_t key) {
+    uint64_t i = mix64(key) & (e->cap - 1);
+    while (e->u[i]) { if (e->k[i] == key) return; i = (i + 1) & (e->cap - 1); }
+    e->u[i] = 1; e->k[i] = key;
+}
+static void es_del(eset_t *e, uint64_t key) {
+    uint64_t i = mix64(key) & (e->cap - 1), mask = e->cap - 1;
+    while (e->u[i] && e->k[i] != key) i = (i + 1) & mask;
+    if (!e->u[i]) return;
+    uint64_t j = i;
+    for (;;) {                                  /* backward-shift deletion */
+        j = (j + 1) & mask;
+        if (!e->u[j]) break;
+        uint64_t h = mix64(e->k[j]) & mask;
+        if ((j > i && (h <= i || h > j)) || (j < i && (h <= i && h > j))) { e->k[i] = e->k[j]; i = j; }
+    }
+    e->u[i] = 0;
+}
+#define DKEY(a, b) (((uint64_t)(uint32_t)(a) << 32) | (uint32_t)(b))
+#define UKEY(a, b) ((a) < (b) ? DKEY(a, b) : DKEY(b, a))
+
+/* group arrays: gof[i] = group of edge i (-1: frozen), gorder = edge indices by group, gstart = offsets */
+static void pick_partner(rng_t *r, const int32_t *gof, const int64_t *gorder, const int64_t *gstart, int64_t i, int64_t *j) {
+    int32_t g = gof[i];
+    int64_t lo = gstart[g], sz = gstart[g + 1] - lo;
+    *j = gorder[lo + (int64_t)rng_below(r, (uint64_t)sz)];
+}
+
+/* directed: edge i = src[i] -> dst[i]; swaps targets (a->b, c->d => a->d, c->b) within groups */
+int64_t null_directed(int64_t m, const int32_t *src, int32_t *dst, const int32_t *gof, const int64_t *gorder,
+                      const int64_t *gstart, int64_t nswaps, uint64_t seed) {
+    rng_t r; rng_seed(&r, seed);
+    eset_t e; es_init(&e, m);
+    for (int64_t i = 0; i < m; i++) es_add(&e, DKEY(src[i], dst[i]));
+    int64_t acc = 0;
+    for (int64_t t = 0; t < nswaps; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)m), j;
+        if (gof[i] < 0) continue;               /* frozen */
+        pick_partner(&r, gof, gorder, gstart, i, &j);
+        int32_t a = src[i], b = dst[i], c = src[j], d = dst[j];
+        if (a == d || c == b || es_has(&e, DKEY(a, d)) || es_has(&e, DKEY(c, b))) continue;
+        es_del(&e, DKEY(a, b)); es_del(&e, DKEY(c, d)); es_add(&e, DKEY(a, d)); es_add(&e, DKEY(c, b));
+        dst[i] = d; dst[j] = b; acc++;
+    }
+    es_free(&e);
+    return acc;
+}
+
+/* undirected: edge i = {ua[i], ub[i]}; double edge swaps {a,b},{c,d} => {a,d},{c,b} (random pairing) */
+int64_t null_undirected(int64_t m, int32_t *ua, int32_t *ub, const int32_t *gof, const int64_t *gorder,
+                        const int64_t *gstart, int64_t nswaps, uint64_t seed) {
+    rng_t r; rng_seed(&r, seed);
+    eset_t e; es_init(&e, m);
+    for (int64_t i = 0; i < m; i++) es_add(&e, UKEY(ua[i], ub[i]));
+    int64_t acc = 0;
+    for (int64_t t = 0; t < nswaps; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)m), j;
+        if (gof[i] < 0) continue;
+        pick_partner(&r, gof, gorder, gstart, i, &j);
+        int32_t a = ua[i], b = ub[i], c = ua[j], d = ub[j];
+        if (rng_next(&r) >> 63) { int32_t x = c; c = d; d = x; }
+        if (a == b || a == c || a == d || b == c || b == d || c == d) continue;
+        if (es_has(&e, UKEY(a, d)) || es_has(&e, UKEY(c, b))) continue;
+        es_del(&e, UKEY(a, b)); es_del(&e, UKEY(ua[j], ub[j])); es_add(&e, UKEY(a, d)); es_add(&e, UKEY(c, b));
+        ua[i] = a; ub[i] = d; ua[j] = c; ub[j] = b; acc++;
+    }
+    es_free(&e);
+    return acc;
+}
+
+/* reciprocal: single edges (sa->sb) swapped as directed edges, rejecting any swap that creates a
+   duplicate or a new mutual pair; mutual pairs {pa,pb} swapped as undirected edges (both directions
+   must be free). Keeps each node's single in/out degree and number of mutual partners. */
+int64_t null_reciprocal(int64_t ms, int32_t *sa, int32_t *sb, int64_t mp, int32_t *pa, int32_t *pb,
+                        int64_t swaps_per_edge, uint64_t seed) {
+    rng_t r; rng_seed(&r, seed);
+    eset_t e; es_init(&e, ms + 2 * mp);
+    for (int64_t i = 0; i < ms; i++) es_add(&e, DKEY(sa[i], sb[i]));
+    for (int64_t i = 0; i < mp; i++) { es_add(&e, DKEY(pa[i], pb[i])); es_add(&e, DKEY(pb[i], pa[i])); }
+    int64_t acc = 0;
+    for (int64_t t = 0; ms > 0 && t < swaps_per_edge * ms; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)ms), j = (int64_t)rng_below(&r, (uint64_t)ms);
+        int32_t a = sa[i], b = sb[i], c = sa[j], d = sb[j];
+        if (a == d || c == b || es_has(&e, DKEY(a, d)) || es_has(&e, DKEY(d, a)) || es_has(&e, DKEY(c, b)) || es_has(&e, DKEY(b, c))) continue;
+        es_del(&e, DKEY(a, b)); es_del(&e, DKEY(c, d)); es_add(&e, DKEY(a, d)); es_add(&e, DKEY(c, b));
+        sb[i] = d; sb[j] = b; acc++;
+    }
+    for (int64_t t = 0; mp > 0 && t < swaps_per_edge * mp; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)mp), j = (int64_t)rng_below(&r, (uint64_t)mp);
+        int32_t a = pa[i], b = pb[i], c = pa[j], d = pb[j];
+        if (rng_next(&r) >> 63) { int32_t x = c; c = d; d = x; }
+        if (a == d || c == b || es_has(&e, DKEY(a, d)) || es_has(&e, DKEY(d, a)) || es_has(&e, DKEY(c, b)) || es_has(&e, DKEY(b, c))) continue;
+        es_del(&e, DKEY(a, b)); es_del(&e, DKEY(b, a)); es_del(&e, DKEY(pa[j], pb[j])); es_del(&e, DKEY(pb[j], pa[j]));
+        es_add(&e, DKEY(a, d)); es_add(&e, DKEY(d, a)); es_add(&e, DKEY(c, b)); es_add(&e, DKEY(b, c));
+        pa[i] = a; pb[i] = d; pa[j] = c; pb[j] = b; acc++;
+    }
+    es_free(&e);
+    return acc;
+}
+
 void free_result(result_t *r) {
     if (!r) return;
     free(r->keys); free(r->counts); free(r->rows); free(r);

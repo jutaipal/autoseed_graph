@@ -36,8 +36,10 @@ Around this core:
   nodes filling any one position of the fragment (positions that are symmetric count as one), so
   that hub counts once.
 - **Scores** against null graphs: `score="ratio"`, (obs + 1)/(exp + 1), or `score="excess"`,
-  obs - exp; optional `z_min` on (obs - exp)/sqrt(exp + 1).
-- **Null models** (all keep every node's degree):
+  obs - exp. With `z_min`, only fragments with (obs - exp)/sqrt(exp + 1) >= z_min are scored (both scores).
+- **Null models** (all keep every node's degree). `autoseed_graph.fastmotifs` has C versions of the
+  first three (same swap rules, about 20x faster, returned as `NullGraph` objects that the counting
+  functions use directly; `.to_networkx()` converts); the Python versions are the reference.
   - `randomized(G, group=, frozen=)`: directed edge swaps (Maslov & Sneppen 2002), only within
     groups such as (edge label) or (source type, target type, sign, spatial bin).
   - `randomized_undirected(G, group=, frozen=)`: the same for undirected edges.
@@ -97,8 +99,9 @@ nodes; `-[x]-` is an undirected edge with label x, `-[x]->` a directed one.
 
 On a synthetic undirected graph (600 TFs in 8 families, 1,500 random interactions of 3 orientation
 types, plus 25 planted bHLH-bZIP-Homeo triangles with fixed orientations), the planted triangle is
-the top motif with its exact orientations (25 distinct instances, 0 expected). The tests run the
-script on planted directed and undirected graphs.
+the top motif with its exact orientations (25 distinct instances, 0.05 expected); five weaker maxima
+come from the random interactions (5-9 instances, z 3.2-3.8). The tests run the script on planted
+directed and undirected graphs. The script uses the C null graphs when the C core is available.
 
 ### Choosing settings
 
@@ -107,7 +110,7 @@ script on planted directed and undirected graphs.
 | node labels | families or classes with enough members; with only two or three labels (e.g. TF / gene) the space of fragments is small, almost every fragment neighbours every other, and local-maximum filtering keeps only the single best one |
 | `--support` | `mni` for networks with hubs (most biological networks); `sets` counts overlapping node sets |
 | `--score` | `ratio` finds rare, strongly enriched motifs (good for regulatory networks); `excess` favours abundant ones and can pick ubiquitous fan-outs |
-| `--min-count`, `--n-null` | small counts are noisy: with 20 nulls, motifs with 5-9 instances pass z >= 3 by chance in random graphs; use more nulls (50+) and a higher minimum |
+| `--n-null`, `--z-min` | many fragment types are tested, so a few pass z >= 3 by chance. In the synthetic test above, 20 nulls and z >= 3 give 5 spurious maxima, 50 nulls give 2 (z 3.0-3.1), and 50 nulls with z >= 4 give only the planted motif; but z >= 4 also removes the real, modest E. coli feed-forward loop (z about 4). Use 50+ nulls, z >= 4 for screening, and treat motifs near the threshold as candidates; replicate data (e.g. two experiments, or left and right brain) is the best check |
 | `--rounds` | keep-features rounds: each round freezes the occurrences of the motifs found so far, so motifs that were neighbours of a stronger motif can appear |
 | null model | degree-preserving within edge-label groups by default; `--null reciprocal` (directed, no edge labels) keeps mutual pairs, which matters when mutual regulation is common |
 
@@ -119,7 +122,7 @@ import autoseed_graph as ag
 from autoseed_graph import fastmotifs as fm   # C core, same results as ag.graph_motifs
 
 # G: networkx DiGraph, node attribute "label", optional integer edge attribute (here "sign")
-nulls = [ag.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(50)]
+nulls = [fm.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(50)]   # C null graphs
 res, labels = fm.grow(G, nulls, 3, 4, edge_label="sign", min_count=10, score="ratio", z_min=3,
                       support="mni")
 for key, score, observed, expected in res[3]:
@@ -150,11 +153,11 @@ python examples/mine_graph.py --nodes ecoli_nodes.csv --node-id gene --edges eco
 2,753 genes (241 TFs), 6,398 signed edges; nodes labelled TF or gene; 145 autoregulatory edges are
 removed (self-loops are not modelled). Results:
 
-- Round 1: the coherent type-1 feed-forward loop (A+>B, A+>C, B+>C): 38 distinct instances, 20.5
-  expected; at 4 nodes it grows into the multi-output feed-forward loop (A and B activating two shared
-  targets), 32 vs 10.8.
-- Round 2: the incoherent type-1 loop (B activates A and C, A represses C), 26 vs 14.9.
-- Rounds 3-4: the other coherent sign combinations of the loop.
+- Round 1: the coherent type-1 feed-forward loop (A+>B, A+>C, B+>C): 38 distinct instances, 19.8
+  expected (z 4.0); at 4 nodes it grows into the multi-output feed-forward loop (A and B activating two
+  shared targets), 32 vs 11.1. Also two TFs repressing each other and a shared target (10 vs 1.1).
+- With `--z-min 3` the run stops after round 1. With `--z-min 2.5`, round 2 adds the incoherent type-1
+  loop (B activates A and C, A represses C): 26 vs 14.9 (z 2.8).
 - Unsigned, against nulls that keep mutual pairs, the feed-forward loop is 2.0x enriched (2,055 vs
   1,044 node sets), the classic result of Shen-Orr et al. 2002.
 
@@ -172,7 +175,7 @@ python examples/grn_motifs.py collectri 4 10 3 collectri_motifs.csv 3 ratio plai
 
 With minimum-image support the top motifs are mutual regulation between two TFs of the same
 structural class plus a shared target (Homeo, C2H2 zinc finger, bZIP, bHLH): 10-23 distinct instances,
-3-15x enriched. This could reflect paralogous TFs regulating each other, or curation bias: literature
+4-15x enriched. This could reflect paralogous TFs regulating each other, or curation bias: literature
 curation favours well-studied TFs. The feed-forward loop is only weakly enriched here (1.1x).
 
 ## Connectome examples (`examples/`)
@@ -264,7 +267,9 @@ and C3 on the other. T5 shows the same with Tm9 on one side and Tm1/Tm2 toward t
   subgraphs of *C. elegans* are about 90 million). Use `grow` from small seeds.
 - Edge labels: nonzero integers in -128..127 (`mine_graph.py` codes any values as 1..127). Node
   labels: at most 65,535 distinct values. Self-loops (autoregulation) are ignored.
-- Null graph construction is pure Python (several seconds per null on 100,000 edges).
+- Null graphs: the C versions take about 0.3 s on 120,000 edges, most of it the Python `group`
+  function called once per edge; `permuted_labels` is Python only (seconds per null). The example
+  scripts other than `mine_graph.py` use the Python nulls that produced the numbers shown.
 - With `support="sets"` (the default in the Python API), a motif built around one hub or one hub
   pair can have a huge count from a single instance; use `support="mni"`.
 - Local maxima above the starting size are greedy (among grown candidates); `permuted_labels`, the

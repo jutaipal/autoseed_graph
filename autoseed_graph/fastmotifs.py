@@ -11,6 +11,7 @@ import importlib.machinery
 import os
 from collections import Counter
 
+import networkx as nx
 import numpy as np
 
 from .graph_motifs import local_maxima, _score
@@ -56,10 +57,135 @@ _L.extend_collect.restype = C.POINTER(_Result)
 _L.canon_many.argtypes = [C.c_int, C.c_int, _P(np.uint16), _P(np.int8), _P(np.uint8)]
 
 
+_L.null_directed.argtypes = [C.c_int64, _P(np.int32), _P(np.int32), _P(np.int32), _P(np.int64), _P(np.int64),
+                             C.c_int64, C.c_uint64]
+_L.null_directed.restype = C.c_int64
+_L.null_undirected.argtypes = [C.c_int64, _P(np.int32), _P(np.int32), _P(np.int32), _P(np.int64), _P(np.int64),
+                               C.c_int64, C.c_uint64]
+_L.null_undirected.restype = C.c_int64
+_L.null_reciprocal.argtypes = [C.c_int64, _P(np.int32), _P(np.int32), C.c_int64, _P(np.int32), _P(np.int32),
+                               C.c_int64, C.c_uint64]
+_L.null_reciprocal.restype = C.c_int64
+
+
+class NullGraph:
+    """A null graph made by the C swaps: the nodes and node attributes of G, rewired edges.
+
+    Accepted wherever these functions take a graph (count_fragments, grow, occurrences). Edge e keeps
+    the attributes of the edge of G it came from. to_networkx() gives a networkx DiGraph.
+    """
+
+    def __init__(self, G, nodes, src, dst, eidx, accepted):
+        self.G, self.nodes = G, nodes
+        self._src, self._dst, self._eidx = src, dst, eidx      # node indices, original edge index (-1: none)
+        self.accepted_swaps = int(accepted)
+        self._edges = None
+
+    def arrays(self):
+        return self._src, self._dst, self._eidx
+
+    def _orig_edges(self):
+        if self._edges is None:
+            self._edges = [(a, b) for a, b in self.G.edges if a != b]
+        return self._edges
+
+    def edge_values(self, name):
+        """Value of edge attribute name for every original edge (index as in arrays()[2])."""
+        if (self._eidx < 0).any():
+            raise ValueError("this null graph has no edge attributes (randomized_reciprocal)")
+        cache = self.__dict__.setdefault("_vals", {})
+        if name not in cache:
+            v = [self.G.edges[e][name] for e in self._orig_edges()]
+            for x in v:
+                if not (isinstance(x, (int, np.integer)) and x != 0 and -128 <= x <= 127):
+                    raise ValueError(f"edge labels must be nonzero integers in -128..127, got {x!r}")
+            cache[name] = np.array(v or [1], np.int64)
+        return cache[name]
+
+    def number_of_edges(self):
+        return len(self._src)
+
+    def to_networkx(self):
+        H = nx.DiGraph()
+        H.add_nodes_from(self.G.nodes(data=True))
+        E = self._orig_edges()
+        for a, b, e in zip(self._src, self._dst, self._eidx):
+            H.add_edge(self.nodes[a], self.nodes[b], **(dict(self.G.edges[E[e]]) if e >= 0 else {}))
+        return H
+
+
+def _groups(G, edges, group, frozen, key=lambda e: e):
+    """gof (group index per edge, -1 frozen), edge order by group, group offsets."""
+    if group:
+        lab = [group(a, b, G.edges[a, b]) for a, b in edges]
+        ids = {g: i for i, g in enumerate(dict.fromkeys(lab))}
+        gof = np.array([ids[g] for g in lab], np.int32)
+    else:
+        gof = np.zeros(len(edges), np.int32)
+    if frozen:
+        fz = {key(e) for e in frozen}
+        gof[[i for i, e in enumerate(edges) if key(e) in fz]] = -1
+    ng = int(gof.max()) + 1 if len(gof) and gof.max() >= 0 else 0
+    order = np.argsort(gof, kind="stable").astype(np.int64)
+    order = order[gof[order] >= 0]
+    start = np.zeros(ng + 1, np.int64)
+    np.add.at(start, gof[gof >= 0] + 1, 1)
+    return gof, order, np.cumsum(start)
+
+
+def _seed64(seed):
+    return int(np.random.SeedSequence(seed).generate_state(1, np.uint64)[0])
+
+
+def randomized(G, swaps_per_edge=10, seed=None, group=None, frozen=None):
+    """C version of graph_motifs.randomized (same swap rules; different random numbers). Returns a
+    NullGraph: every node keeps its in/out degree (per group), edges keep their attributes."""
+    nodes = list(G.nodes); idx = {u: i for i, u in enumerate(nodes)}
+    edges = [(a, b) for a, b in G.edges if a != b]
+    src = np.array([idx[a] for a, b in edges], np.int32); dst = np.array([idx[b] for a, b in edges], np.int32)
+    gof, order, start = _groups(G, edges, group, frozen)
+    acc = _L.null_directed(len(edges), src, dst, gof, order, start, swaps_per_edge * len(edges), _seed64(seed)) \
+        if len(edges) else 0
+    return NullGraph(G, nodes, src, dst, np.arange(len(edges)), acc)
+
+
+def randomized_undirected(G, swaps_per_edge=10, seed=None, group=None, frozen=None):
+    """C version of graph_motifs.randomized_undirected (undirected edges stored as mutual pairs)."""
+    nodes = list(G.nodes); idx = {u: i for i, u in enumerate(nodes)}
+    und = [(a, b) for a, b in G.edges if idx[a] < idx[b]]
+    for a, b in und:
+        if not G.has_edge(b, a):
+            raise ValueError(f"edge {a}->{b} is not mutual; randomized_undirected needs undirected edges")
+    if sum(1 for a, b in G.edges if a != b) != 2 * len(und):
+        raise ValueError("every edge must be mutual")
+    ua = np.array([idx[a] for a, b in und], np.int32); ub = np.array([idx[b] for a, b in und], np.int32)
+    gof, order, start = _groups(G, und, group, frozen, key=frozenset)
+    acc = _L.null_undirected(len(und), ua, ub, gof, order, start, swaps_per_edge * len(und), _seed64(seed)) \
+        if len(und) else 0
+    E = [(a, b) for a, b in G.edges if a != b]; pos = {e: i for i, e in enumerate(E)}
+    e_of = np.array([pos[e] for e in und], np.int64)       # attributes of the (a, b) direction
+    return NullGraph(G, nodes, np.concatenate([ua, ub]), np.concatenate([ub, ua]), np.concatenate([e_of, e_of]), acc)
+
+
+def randomized_reciprocal(G, swaps_per_edge=10, seed=None):
+    """C version of graph_motifs.randomized_reciprocal (keeps mutual partners; edge attributes dropped)."""
+    nodes = list(G.nodes); idx = {u: i for i, u in enumerate(nodes)}
+    E = {(idx[a], idx[b]) for a, b in G.edges if a != b}
+    mutual = [(a, b) for a, b in E if (b, a) in E and a < b]
+    single = [(a, b) for a, b in E if (b, a) not in E]
+    sa = np.array([a for a, b in single], np.int32); sb = np.array([b for a, b in single], np.int32)
+    pa = np.array([a for a, b in mutual], np.int32); pb = np.array([b for a, b in mutual], np.int32)
+    acc = _L.null_reciprocal(len(sa), sa, sb, len(pa), pa, pb, swaps_per_edge, _seed64(seed))
+    src = np.concatenate([sa, pa, pb]); dst = np.concatenate([sb, pb, pa])
+    return NullGraph(G, nodes, src, dst, np.full(len(src), -1, np.int64), acc)
+
+
 class _Graph:
     """CSR arrays of G (same coding as graph_motifs._prep)."""
 
     def __init__(self, G, label, edge_label, label_list):
+        if isinstance(G, NullGraph):
+            return self._from_null(G, label, edge_label, label_list)
         nodes = list(G.nodes)
         idx = {u: i for i, u in enumerate(nodes)}
         code = {l: i for i, l in enumerate(label_list)}
@@ -84,8 +210,30 @@ class _Graph:
         self.nidx = und[:, 1].astype(np.int32)
         self.nptr = np.zeros(self.n + 1, np.int64); np.add.at(self.nptr, und[:, 0] + 1, 1); self.nptr = np.cumsum(self.nptr)
 
+    def _from_null(self, H, label, edge_label, label_list):
+        code = {l: i for i, l in enumerate(label_list)}
+        self.n = len(H.nodes)
+        self.lab = np.array([code[H.G.nodes[u][label]] for u in H.nodes], np.uint16)
+        src, dst, eidx = H.arrays()
+        el = H.edge_values(edge_label)[eidx] if edge_label else np.ones(len(src), np.int8)
+        self._build(src.astype(np.int64), dst.astype(np.int64), el.astype(np.int8))
+
+    def _build(self, src, dst, el):
+        o = np.lexsort((dst, src))
+        self.oidx = dst[o].astype(np.int32); self.olab = el[o]
+        self.optr = np.zeros(self.n + 1, np.int64); np.add.at(self.optr, src + 1, 1); self.optr = np.cumsum(self.optr)
+        und = np.unique(np.concatenate([np.stack([src, dst], 1), np.stack([dst, src], 1)]), axis=0) \
+            if len(src) else np.zeros((0, 2), np.int64)
+        self.nidx = und[:, 1].astype(np.int32)
+        self.nptr = np.zeros(self.n + 1, np.int64); np.add.at(self.nptr, und[:, 0] + 1, 1); self.nptr = np.cumsum(self.nptr)
+
     def args(self):
         return (self.n, self.nptr, self.nidx, self.optr, self.oidx, self.olab, self.lab)
+
+
+def _label_list(G, label):
+    base = G.G if isinstance(G, NullGraph) else G
+    return sorted({base.nodes[u][label] for u in base.nodes}, key=str)
 
 
 def _decode(b, k):
@@ -188,7 +336,7 @@ def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1
     """Same as graph_motifs.count_fragments (identical keys and counts, support "sets" or "mni");
     optionally only fragments with count >= min_count. n_parts > 1 lowers memory (exact)."""
     _check_k(k)
-    label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    label_list = _label_list(G, label)
     g = _Graph(G, label, edge_label, label_list)
     return Counter({_decode(b, k): c for b, c in _count(g, k, None, min_count, threads, n_parts, support).items()}), label_list
 
@@ -199,7 +347,7 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     null fragments absent from the data are never transferred to Python. Extensions are counted in C
     without being stored; only occurrences of the current seeds are kept (memory-bounded)."""
     _check_k(k0); _check_k(k_max)
-    label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    label_list = _label_list(G, label)
     gs = [_Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     n_null = len(null_graphs)
     obs = _count(gs[0], k0, None, min_count, threads, n_parts, support)
@@ -240,7 +388,7 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
 def occurrences(G, keys, k, label="label", edge_label=None, threads=0):
     """Node sets (tuples of node ids of G) of all occurrences of the given fragment keys."""
     _check_k(k)
-    label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    label_list = _label_list(G, label)
     g = _Graph(G, label, edge_label, label_list)
     nodes = list(G.nodes)
     enc = []

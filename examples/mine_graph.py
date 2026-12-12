@@ -94,14 +94,15 @@ grp = lambda u, v, d: d["e"]
 rows, kept, frozen = [], [], set()
 for rnd in range(1, a.rounds + 1):
     t = time.time()
+    nl = ag.fastmotifs or ag.graph_motifs   # C null graphs when available (same rules, other random numbers)
     if a.undirected:
-        nulls = [ag.randomized_undirected(G, seed=a.seed + s, group=grp, frozen=frozen) for s in range(a.n_null)]
+        nulls = [nl.randomized_undirected(G, seed=a.seed + s, group=grp, frozen=frozen) for s in range(a.n_null)]
     elif a.null == "reciprocal":
         if frozen:
             sys.exit("--rounds > 1 is not available with --null reciprocal")
-        nulls = [ag.randomized_reciprocal(G, seed=a.seed + s) for s in range(a.n_null)]
+        nulls = [nl.randomized_reciprocal(G, seed=a.seed + s) for s in range(a.n_null)]
     else:
-        nulls = [ag.randomized(G, seed=a.seed + s, group=grp, frozen=frozen) for s in range(a.n_null)]
+        nulls = [nl.randomized(G, seed=a.seed + s, group=grp, frozen=frozen) for s in range(a.n_null)]
     t1 = time.time()
     kw = dict(edge_label="e", min_count=a.min_count, score=a.score, z_min=a.z_min, support=a.support)
     if fm is ag.fastmotifs:

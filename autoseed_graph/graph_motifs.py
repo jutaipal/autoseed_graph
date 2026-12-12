@@ -400,6 +400,8 @@ def local_maxima(scores, min_score=-np.inf):
 
 def _prep(G, label, edge_label, label_list):
     """Integer-indexed arrays of G (labels coded by label_list)."""
+    if hasattr(G, "to_networkx"):  # fastmotifs.NullGraph
+        G = G.to_networkx()
     nodes = list(G.nodes)
     idx = {u: i for i, u in enumerate(nodes)}
     code = {l: i for i, l in enumerate(label_list)}
@@ -447,16 +449,14 @@ def _extend(d, occ):
 def _score(o, e, pseudo, score, z_min):
     """Fragment score from observed count o and expected count e (mean over nulls).
     ratio:  (o + pseudo) / (e + pseudo).
-    excess: o - e (as motifscan's shard extension); with z_min, fragments with
-            (o - e) / sqrt(e + 1) < z_min are not scored (approximate Poisson z; +1 avoids e = 0).
-    Returns None for fragments that are not scored."""
-    if score == "ratio":
-        return (o + pseudo) / (e + pseudo)
-    if score == "excess":
-        if z_min is not None and (o - e) / np.sqrt(e + 1.0) < z_min:
-            return None
-        return o - e
-    raise ValueError('score must be "ratio" or "excess"')
+    excess: o - e (as motifscan's shard extension).
+    With z_min (either score), fragments with (o - e) / sqrt(e + 1) < z_min are not scored
+    (approximate Poisson z; +1 avoids e = 0). Returns None for fragments that are not scored."""
+    if score not in ("ratio", "excess"):
+        raise ValueError('score must be "ratio" or "excess"')
+    if z_min is not None and (o - e) / np.sqrt(e + 1.0) < z_min:
+        return None
+    return (o + pseudo) / (e + pseudo) if score == "ratio" else o - e
 
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0,

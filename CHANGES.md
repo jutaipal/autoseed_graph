@@ -14,6 +14,13 @@
   optional frozen edges.
 - README rewritten: mining your own graph (TF-TF), settings guide, gene regulatory (E. coli RegulonDB,
   human CollecTRI) and connectome examples with results.
+- Null graphs in C: `fastmotifs.randomized`, `randomized_undirected`, `randomized_reciprocal` (same swap
+  rules as the Python versions, xoshiro256** random numbers, about 20x faster) return `NullGraph` objects
+  that `count_fragments`, `grow` and `occurrences` use directly (`.to_networkx()` converts; the Python
+  `grow` accepts them too). Tests: invariants, exact use in counting, and expected counts statistically
+  equivalent to the Python nulls (688 fragment types, largest |z| 3.4). `mine_graph.py` uses them.
+- Fix: `z_min` was ignored with `score="ratio"`; it now filters with both scores, as documented. Results
+  of ratio runs with `z_min` change: maxima below the threshold are no longer reported (README updated).
 
 ## v0.1.1 (2026-12-12)
 

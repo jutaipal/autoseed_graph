@@ -9,7 +9,7 @@ import pytest
 import autoseed_graph
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py"]  # need the C core
+FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py"]  # need the C core
 
 
 @pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py"] + FAST)
