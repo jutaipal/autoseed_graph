@@ -493,3 +493,117 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
         seeds = {key for key, _ in maxima}
         occ = [_extend(d, {key: o[key] for key in seeds if key in o}) for d, o in zip(data, occ)]
     return res, label_list
+
+
+# ---------------------------------------------------------------- repeated-unit (twin) families
+
+def twin_roles(key, attached="all"):
+    """Roles of a fragment that can repeat: orbits whose nodes are structural twins (same label, no edges
+    among them, identical edges to every other node). Returns [(orbit positions, core positions,
+    {core position: (edge core->role, edge role->core)}, role label)]; edge values 0 = no edge.
+    attached="all": only roles with an edge to every core node (e.g. two TFs -> n shared targets);
+    a role tied to fewer core nodes measures a single node's degree, which degree-preserving nulls
+    explain, and repeats each core for every unattached core node. attached="any": all twin roles."""
+    lab, A = _parts(key)
+    k = len(lab)
+    _, orb = canonical_orbits(lab, A)
+    roles = []
+    for o in sorted(set(orb)):
+        O = [i for i in range(k) if orb[i] == o]
+        core = [i for i in range(k) if orb[i] != o]
+        if not core or any(A[i, j] for i in O for j in O):
+            continue
+        att = {c: (int(A[c, O[0]]), int(A[O[0], c])) for c in core}
+        if any((int(A[c, i]), int(A[i, c])) != att[c] for i in O for c in core):
+            continue
+        if attached == "all" and any(att[c] == (0, 0) for c in core):
+            continue
+        roles.append((O, core, att, lab[O[0]]))
+    return roles
+
+
+def twin_families(G, null_graphs, key, label="label", edge_label=None, n_max=100, attached="all"):
+    """Repeated-unit families of fragment key (reference implementation, networkx).
+
+    For each twin role of the fragment (see twin_roles, attached), the core is the fragment without that role.
+    For every distinct core occurrence (the core part of an occurrence of the fragment), m = number of
+    nodes w with the role's label whose edges to the core are exactly the role's edges (both directions,
+    labels included; edges among such nodes are not checked). Returns a list of dicts, one per role:
+    role (orbit positions), core (positions), observed[n] = number of cores with m >= n and
+    expected[n] = mean over null graphs, for n = 1..n_max.
+    """
+    labs = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    code = {l: i for i, l in enumerate(labs)}
+    k = len(key[0])
+    out = []
+    graphs = [G] + [H.to_networkx() if hasattr(H, "to_networkx") else H for H in null_graphs]
+    for O, core, att, rlab in twin_roles(key, attached):
+        curves = []
+        for H in graphs:
+            d = _prep(H, label, edge_label, labs)
+            occ = _enumerate(d, k).get(key, set())
+            lab_i, outd, _ = d
+            nodes = list(H.nodes)
+            el = lambda a, b: outd[a].get(b, 0)
+            cores = {}
+            for U in occ:
+                U = tuple(U)
+                _, orb = canonical_orbits([lab_i[i] for i in U], [[el(i, j) for j in U] for i in U])
+                # orbit id of the role = smallest canonical position of O (O[0] is the smallest)
+                cnodes = tuple(sorted((u, o) for u, o in zip(U, orb) if o != O[0]))
+                cores[tuple(u for u, _ in cnodes)] = {u: o for u, o in cnodes}
+            # pattern by core orbit id (canonical smallest position of each core node's orbit)
+            _, korb = canonical_orbits(list(key[0]), np.array(key[1]).reshape(k, k))
+            att_by_orbit = {korb[c]: att[c] for c in core}
+            m = []
+            for cn, corb in cores.items():
+                cnt = 0
+                for w in range(len(nodes)):
+                    if w in corb or lab_i[w] != rlab:
+                        continue
+                    if all((el(c, w), el(w, c)) == att_by_orbit[corb[c]] for c in cn):
+                        cnt += 1
+                m.append(cnt)
+            m = np.array(m, int)
+            curves.append(np.array([(m >= n).sum() for n in range(1, n_max + 1)]))
+        out.append(dict(role=O, core=core, observed=curves[0],
+                        expected=np.mean(curves[1:], axis=0) if len(curves) > 1 else np.zeros(n_max)))
+    return out
+
+
+def collapse_twins(G, label="label", edge_label=None, max_rounds=20):
+    """Merge structural twins: nodes with the same label and identical labelled in- and out-neighbours
+    (e.g. genes of one operon, which share every regulator). One pass merges every twin group: twins
+    share all neighbours, so merging them changes no other node's neighbourhood (the loop only confirms
+    that no twins are left). Twins adjacent to each other are not merged (their neighbourhoods differ).
+
+    Returns (Q, members): Q a DiGraph with one node per group (the first member's id), node attributes
+    label and multiplicity (group size), edges carrying edge_label as in G; members = {node of Q: [nodes of G]}.
+    Self-loops are dropped, as in the rest of the package.
+    """
+    el = (lambda d: d[edge_label]) if edge_label else (lambda d: 1)
+    members = {u: [u] for u in G.nodes}
+    H = nx.DiGraph()
+    H.add_nodes_from((u, {label: G.nodes[u][label]}) for u in G.nodes)
+    H.add_edges_from((a, b, {"_e": el(d)}) for a, b, d in G.edges(data=True) if a != b)
+    for _ in range(max_rounds):
+        sig = {}
+        for u in H.nodes:
+            s = (H.nodes[u][label],
+                 frozenset((v, H.edges[v, u]["_e"]) for v in H.predecessors(u)),
+                 frozenset((v, H.edges[u, v]["_e"]) for v in H.successors(u)))
+            sig.setdefault(s, []).append(u)
+        groups = [g for g in sig.values() if len(g) > 1]
+        if not groups:
+            break
+        for g in groups:
+            rep = g[0]
+            for u in g[1:]:
+                members[rep].extend(members.pop(u))
+                H.remove_node(u)
+    Q = nx.DiGraph()
+    for u in H.nodes:
+        Q.add_node(u, **{label: H.nodes[u][label], "multiplicity": len(members[u])})
+    for a, b, d in H.edges(data=True):
+        Q.add_edge(a, b, **({edge_label: d["_e"]} if edge_label else {}))
+    return Q, {u: members[u] for u in Q.nodes}

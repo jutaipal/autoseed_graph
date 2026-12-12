@@ -14,7 +14,7 @@ from collections import Counter
 import networkx as nx
 import numpy as np
 
-from .graph_motifs import local_maxima, _score
+from .graph_motifs import _score
 
 _here = os.path.dirname(os.path.abspath(__file__))
 _libs = [os.path.join(_here, "_fastlib" + suf) for suf in importlib.machinery.EXTENSION_SUFFIXES]
@@ -230,6 +230,15 @@ class _Graph:
     def args(self):
         return (self.n, self.nptr, self.nidx, self.optr, self.oidx, self.olab, self.lab)
 
+    def in_csr(self):
+        """In-edges by target: iptr, iidx (sources, sorted), ilab."""
+        if not hasattr(self, "_in"):
+            src = np.repeat(np.arange(self.n, dtype=np.int64), np.diff(self.optr))
+            o = np.lexsort((src, self.oidx))
+            iptr = np.zeros(self.n + 1, np.int64); np.add.at(iptr, self.oidx.astype(np.int64) + 1, 1)
+            self._in = (np.cumsum(iptr), src[o].astype(np.int32), self.olab[o].copy())
+        return self._in
+
 
 def _label_list(G, label):
     base = G.G if isinstance(G, NullGraph) else G
@@ -398,3 +407,119 @@ def occurrences(G, keys, k, label="label", edge_label=None, threads=0):
     al, na = _sorted_keys(enc, 2 * k + k * k)
     rows = _rows(_L.esu_collect(*g.args(), k, al, na, threads))
     return [tuple(nodes[i] for i in r) for r in rows]
+
+
+_L.row_orbits.argtypes = [C.c_int, _P(np.int64), _P(np.int32), _P(np.int8), _P(np.uint16), _P(np.int32),
+                          C.c_int64, C.c_int, _P(np.uint8), _P(np.int32), C.c_int]
+_L.twin_counts.argtypes = [C.c_int, _P(np.int64), _P(np.int32), _P(np.int8), _P(np.int64), _P(np.int32), _P(np.int8),
+                           _P(np.uint16), _P(np.int32), _P(np.int32), C.c_int64, C.c_int, C.c_int, _P(np.int8),
+                           _P(np.int8), C.c_int, _P(np.int64), C.POINTER(C.c_int64), C.c_int]
+
+
+def _key_bytes(key):
+    return np.asarray(key[0], np.uint16).tobytes() + np.asarray(key[1], np.int8).tobytes()
+
+
+def twin_families(G, null_graphs, key, label="label", edge_label=None, n_max=100, threads=0, attached="all"):
+    """Same as graph_motifs.twin_families (identical results), using the C core for occurrences and
+    orbits. G and null graphs may be networkx graphs or NullGraph objects."""
+    return twin_families_many(G, null_graphs, [key], label, edge_label, n_max, threads, attached)[key]
+
+
+def twin_families_many(G, null_graphs, keys, label="label", edge_label=None, n_max=100, threads=0, attached="all"):
+    """twin_families for several fragment keys at once (each graph is prepared once).
+    Returns {key: [role dicts]} (see graph_motifs.twin_families)."""
+    from .graph_motifs import twin_roles, canonical_orbits
+    label_list = _label_list(G, label)
+    todo = []
+    for key in keys:
+        k = len(key[0]); _check_k(k)
+        roles = twin_roles(key, attached)
+        _, korb = canonical_orbits(list(key[0]), np.array(key[1]).reshape(k, k))
+        todo.append((key, k, roles, korb, np.frombuffer(_key_bytes(key), np.uint8).copy()))
+    curves = {key: {i: [] for i in range(len(roles))} for key, _, roles, _, _ in todo}
+    for H in [G] + list(null_graphs):
+        g = _Graph(H, label, edge_label, label_list)
+        iptr, iidx, ilab = g.in_csr()
+        by_k = {}
+        for item in todo:  # one enumeration per fragment size, split by canonical key
+            if item[2]:
+                by_k.setdefault(item[1], []).append(item)
+        per_key = {}
+        for k, items in by_k.items():
+            kl = 2 * k + k * k
+            al, na = _sorted_keys([_key_bytes(it[0]) for it in items], kl)
+            rows = np.ascontiguousarray(_rows(_L.esu_collect(*g.args(), k, al, na, threads)), np.int32)
+            orb = np.zeros(len(rows) * k, np.int32); rk = np.zeros(len(rows) * kl, np.uint8)
+            if len(rows):
+                _L.row_orbits(g.n, g.optr, g.oidx, g.olab, g.lab, rows, len(rows), k, rk, orb, threads)
+            rk = rk.reshape(len(rows), kl); orb = orb.reshape(len(rows), k)
+            for it in items:
+                sel = (rk == np.frombuffer(_key_bytes(it[0]), np.uint8)).all(axis=1) if len(rows) else np.zeros(0, bool)
+                per_key[it[0]] = (np.ascontiguousarray(rows[sel]), np.ascontiguousarray(orb[sel]).ravel())
+        for key, k, roles, korb, kb in todo:
+            if not roles:
+                continue
+            rows, orb = per_key[key]
+            for ri, (O, core, att, rlab) in enumerate(roles):
+                att_out = np.zeros(k, np.int8); att_in = np.zeros(k, np.int8)
+                for c in core:
+                    att_out[korb[c]], att_in[korb[c]] = att[c]
+                m = np.zeros(max(len(rows), 1), np.int64); nc = C.c_int64(0)
+                if len(rows):
+                    _L.twin_counts(g.n, g.optr, g.oidx, g.olab, iptr, iidx, ilab, g.lab, rows, orb, len(rows), k,
+                                   int(O[0]), att_out, att_in, int(rlab), m, C.byref(nc), threads)
+                m = m[:nc.value]
+                curves[key][ri].append(np.array([(m >= n).sum() for n in range(1, n_max + 1)]))
+    return {key: [dict(role=O, core=core, observed=curves[key][i][0],
+                       expected=np.mean(curves[key][i][1:], axis=0) if len(curves[key][i]) > 1 else np.zeros(n_max))
+                  for i, (O, core, att, rlab) in enumerate(roles)]
+            for key, k, roles, korb, kb in todo}
+
+
+_L.neighbour_keys.argtypes = [C.c_int, C.c_int, _P(np.uint16), _P(np.int8), _P(np.uint8), _P(np.uint8), _P(np.uint8),
+                              C.c_int]
+
+
+def local_maxima(scores, min_score=-np.inf, threads=0):
+    """Same as graph_motifs.local_maxima (identical results, ties included), with the neighbour-group
+    canonical forms computed in C."""
+    keys = list(scores)
+    s = np.array([scores[k] for k in keys], dtype=float)
+    member = [None] * len(keys)
+    by_k = {}
+    for i, key in enumerate(keys):
+        by_k.setdefault(len(key[0]), []).append(i)
+    for k, idx in by_k.items():
+        _check_k(k)
+        n = len(idx)
+        lab = np.ascontiguousarray([keys[i][0] for i in idx], np.uint16).reshape(n * k)
+        A = np.ascontiguousarray([keys[i][1] for i in idx], np.int8).reshape(n * k * k)
+        if (lab == 65535).any():
+            raise ValueError("label code 65535 is reserved")
+        kl, kl1 = 2 * k + k * k, 2 * (k - 1) + (k - 1) ** 2
+        sub = np.zeros(n * k * kl, np.uint8); dl = np.zeros(n * k * max(kl1, 1), np.uint8); ok = np.zeros(n * k, np.uint8)
+        _L.neighbour_keys(n, k, lab, A, sub, dl, ok, threads)
+        sub = sub.reshape(n, k, kl); dl = dl.reshape(n, k, max(kl1, 1)); ok = ok.reshape(n, k)
+        for j, i in enumerate(idx):
+            g = {("sub", k, sub[j, v].tobytes()) for v in range(k)}
+            g |= {("del", k, dl[j, v].tobytes()) for v in range(k) if ok[j, v]}
+            member[i] = g
+    groups = {}
+    for i, g in enumerate(member):  # top-2 per group, same order and tie rule as graph_motifs.local_maxima
+        for gk in g:
+            t = groups.setdefault(gk, [(-np.inf, -1), (-np.inf, -1)])
+            if s[i] > t[0][0]:
+                t[1] = t[0]
+                t[0] = (s[i], i)
+            elif s[i] > t[1][0]:
+                t[1] = (s[i], i)
+    out = []
+    for i in range(len(keys)):
+        best = -np.inf
+        for gk in member[i]:
+            (s1, i1), (s2, _) = groups[gk]
+            best = max(best, s2 if i1 == i else s1)
+        if s[i] > best and s[i] >= min_score:
+            out.append((keys[i], s[i]))
+    return sorted(out, key=lambda x: -x[1])

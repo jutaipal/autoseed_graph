@@ -9,7 +9,7 @@ import pytest
 import autoseed_graph
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py"]  # need the C core
+FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py", "check_families.py", "check_localmax.py"]  # need the C core
 
 
 @pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py"] + FAST)
@@ -42,7 +42,7 @@ def test_public_api():
     for name in ("count_fragments", "local_maxima", "grow", "randomized", "randomized_reciprocal",
                  "permuted_labels", "fragment_arrays", "canonical"):
         assert callable(getattr(autoseed_graph, name))
-    assert autoseed_graph.__version__ == "0.1.2"
+    assert autoseed_graph.__version__ == "0.1.3"
 
 
 def _planted_csv(tmp_path, undirected):
@@ -69,8 +69,8 @@ def _planted_csv(tmp_path, undirected):
 def test_mine_graph_script(tmp_path, undirected):
     if autoseed_graph.fastmotifs is None:
         pytest.skip("C core not built")
+    pd = pytest.importorskip("pandas")
     import subprocess, sys
-    import pandas as pd
     _planted_csv(tmp_path, undirected)
     script = os.path.join(HERE, "..", "examples", "mine_graph.py")
     cmd = [sys.executable, script, "--nodes", str(tmp_path / "n.csv"), "--edges", str(tmp_path / "e.csv"),

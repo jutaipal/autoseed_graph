@@ -1,5 +1,22 @@
 # Changes
 
+## v0.1.3 (2026-12-12)
+
+- Repeated-unit families: `twin_families` / `twin_families_many` (C) and `graph_motifs.twin_families`
+  (networkx reference, identical results): for a motif and a twin role connected to every core node,
+  the number of cores with at least n nodes in that role, observed and expected, for every n.
+  `twin_roles(key, attached=)`. Occurrences, orbits and counts in C (`row_orbits`, `twin_counts`).
+- `collapse_twins`: merge structural twins (same label, identical labelled neighbours) into one node with
+  a multiplicity.
+- `fastmotifs.local_maxima`: local maxima with the neighbour-group canonical forms computed in C (about
+  10x faster: 70,402 fragment types in 0.8 s instead of 8.4 s); identical results to
+  `graph_motifs.local_maxima`, ties included; used by `fastmotifs.grow`.
+- `mine_graph.py`: `--families all3|maxima`, `--family-n-max`, `--collapse-twins`, `--group-labels`
+  (nulls keep type-to-type wiring).
+- Tests: families C == reference, planted bi-fans recovered (single-TF fan-outs correctly explained by
+  degree), twin collapsing, C local maxima == Python (ties, mixed sizes); test extras include pandas.
+- README: families and twin collapsing, E. coli results with both.
+
 ## v0.1.2 (2026-12-12)
 
 - `support="mni"` in `count_fragments` and `grow` (C and Python): minimum-image support, the minimum over

@@ -37,6 +37,16 @@ p.add_argument("--support", choices=["mni", "sets"], default="mni")
 p.add_argument("--min-count", type=int, default=10); p.add_argument("--z-min", type=float, default=3.0)
 p.add_argument("--rounds", type=int, default=1); p.add_argument("--seed", type=int, default=0)
 p.add_argument("--threads", type=int, default=0); p.add_argument("--out", default="motifs.csv")
+p.add_argument("--families", choices=["none", "maxima", "all3"], default="none",
+               help="repeated-unit families: for the motifs found (maxima) or for every 3-node motif with "
+                    "support >= min-count (all3), count how many nodes fill each twin role per core, by family "
+                    "size n, against fresh nulls (no frozen edges); written to <out>.families.csv")
+p.add_argument("--family-n-max", type=int, default=50)
+p.add_argument("--collapse-twins", action="store_true",
+               help="merge structural twins first (same label, identical labelled neighbours, e.g. genes of one "
+                    "operon); motifs and families are then counted on the collapsed graph")
+p.add_argument("--group-labels", action="store_true",
+               help="nulls also keep type-to-type wiring: swaps only within (source label, target label, edge label)")
 a = p.parse_args()
 
 fm = ag.fastmotifs or ag.graph_motifs
@@ -75,6 +85,14 @@ print(f"{G.number_of_nodes()} nodes, {G.number_of_edges() // (2 if a.undirected 
       f"{'undirected' if a.undirected else 'directed'} edges, {len(set(label.values()))} node labels, "
       f"{len(names)} edge labels; self-loops dropped: {loops}; repeated edges with different labels "
       f"(last kept): {conflicts}")
+if a.collapse_twins:
+    n0 = G.number_of_nodes()
+    G, members = ag.collapse_twins(G, edge_label="e")
+    big = sorted(members.values(), key=len, reverse=True)[:3]
+    print(f"collapsed twins: {n0} -> {G.number_of_nodes()} nodes; largest groups: "
+          + "; ".join(f"{len(m)} ({', '.join(map(str, m[:4]))}{', ...' if len(m) > 4 else ''})" for m in big))
+if a.group_labels and (a.undirected or a.null == "reciprocal"):
+    sys.exit("--group-labels is available for directed graphs with --null plain")
 if a.null == "reciprocal" and (a.undirected or len(names) > 1):
     sys.exit("--null reciprocal is for directed graphs without edge labels")
 
@@ -90,8 +108,9 @@ def describe(key, labels):
             parts.append(f"{L[i]}-[{name_of[int(A[i, j])]}]->{L[j]}" if len(names) > 1 else f"{L[i]}->{L[j]}")
     return " ".join(f"{L[i]}={labels[l]}" for i, l in enumerate(lab)) + " | " + " ".join(parts)
 
-grp = lambda u, v, d: d["e"]
-rows, kept, frozen = [], [], set()
+grp = (lambda u, v, d: (G.nodes[u]["label"], G.nodes[v]["label"], d["e"])) if a.group_labels else \
+      (lambda u, v, d: d["e"])
+rows, kept, frozen, found = [], [], set(), []
 for rnd in range(1, a.rounds + 1):
     t = time.time()
     nl = ag.fastmotifs or ag.graph_motifs   # C null graphs when available (same rules, other random numbers)
@@ -112,6 +131,7 @@ for rnd in range(1, a.rounds + 1):
           + ", ".join(f"k={k}: {len(v)} maxima" for k, v in res.items()), flush=True)
     for k, lst in res.items():
         for key, s_, o, x in lst:
+            found.append(key)
             rows.append(dict(round=rnd, k=k, score=round(s_, 3), observed=o, expected=round(x, 2),
                              ratio=round((o + 1) / (x + 1), 2), z=round((o - x) / np.sqrt(x + 1), 1),
                              motif=describe(key, labels)))
@@ -126,6 +146,45 @@ for rnd in range(1, a.rounds + 1):
         print(f"  kept {len(kept)} motifs; {len(frozen)} edges frozen in the next nulls", flush=True)
 out = pd.DataFrame(rows)
 print(f"\nwrote {len(out)} motifs to {a.out}")
+
+if a.families != "none":
+    if ag.fastmotifs is None:
+        sys.exit("--families needs the C core")
+    if a.families == "all3":
+        c3, labels3 = ag.fastmotifs.count_fragments(G, 3, edge_label="e", support=a.support, min_count=a.min_count)
+        fkeys = list(c3)
+    else:
+        fkeys = list(dict.fromkeys(found))
+    nl = ag.fastmotifs
+    if a.undirected:
+        fnulls = [nl.randomized_undirected(G, seed=a.seed + s, group=grp) for s in range(a.n_null)]
+    elif a.null == "reciprocal":
+        fnulls = [nl.randomized_reciprocal(G, seed=a.seed + s) for s in range(a.n_null)]
+    else:
+        fnulls = [nl.randomized(G, seed=a.seed + s, group=grp) for s in range(a.n_null)]
+    t = time.time()
+    fam = ag.fastmotifs.twin_families_many(G, fnulls, fkeys, edge_label="e", n_max=a.family_n_max, threads=a.threads)
+    labels_all = sorted({G.nodes[u]["label"] for u in G.nodes}, key=str)
+    frows = []
+    for key, roles in fam.items():
+        for r in roles:
+            for n in range(len(r["role"]), a.family_n_max + 1):
+                o, x = int(r["observed"][n - 1]), float(r["expected"][n - 1])
+                if o < a.min_count:
+                    break
+                frows.append(dict(motif=describe(key, labels_all), core=" ".join(L[i] for i in r["core"]),
+                                  repeated_role=L[r["role"][0]], n=n, observed=o, expected=round(x, 2),
+                                  ratio=round((o + 1) / (x + 1), 2), z=round((o - x) / np.sqrt(x + 1), 1)))
+    fo = pd.DataFrame(frows)
+    fname = a.out.rsplit(".", 1)[0] + ".families.csv"
+    fo.to_csv(fname, index=False)
+    print(f"\nfamilies for {len(fkeys)} motifs in {time.time() - t:.0f}s: {len(fo)} rows (motif, role, size n) "
+          f"with >= {a.min_count} cores, written to {fname}")
+    if len(fo):
+        best = fo[fo.z >= a.z_min].sort_values("ratio", ascending=False).drop_duplicates(["motif", "repeated_role"])
+        pd.set_option("display.width", 250, "display.max_colwidth", 110)
+        print("largest enrichment per family (z >= z-min): n = number of nodes in the repeated role")
+        print(best.head(15).to_string(index=False))
 if len(out):
     pd.set_option("display.width", 250, "display.max_colwidth", 140)
     print(out.head(20).to_string(index=False))

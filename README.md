@@ -31,6 +31,16 @@ Around this core:
 - **Growing** (`grow`): local maxima at k nodes are extended by one node at a time, re-scored, and
   the local maxima at k+1 kept, like extending a seed. Counts are exact; at k > k0 the maxima are
   taken among the grown candidates only (greedy). Extensions are counted without being stored.
+- **Repeated-unit families** (`twin_families`): many motifs come in variable sizes: two TFs sharing
+  n targets (bi-fan), a feed-forward loop with n shared outputs, n TFs co-regulating the same genes.
+  For a motif and one of its roles whose nodes are structural twins (same label, same edges to the
+  rest) and which is connected to every other node (the core), the family counts, for every distinct
+  core in the data, how many nodes fill that role, and compares the number of cores with at least n
+  such nodes with the null graphs, for every n. A role tied to a single core node (one TF and its n
+  targets) is not reported: it measures a node's degree, which the nulls keep.
+- **Collapsing twins** (`collapse_twins`): nodes with the same label and identical labelled neighbours
+  (genes of one operon, or all targets of a TF that have no other regulator) are merged into one node
+  with a multiplicity before mining, so motifs describe distinct building blocks rather than copies.
 - **Counting** (`support=`): `"sets"` counts node sets, which overlap: a hub with 1,000 targets gives
   about 500,000 fan-out sets. `"mni"` (minimum-image support) counts the smallest number of distinct
   nodes filling any one position of the fragment (positions that are symmetric count as one), so
@@ -62,7 +72,7 @@ For the examples and tests, clone the repository:
 ```bash
 git clone https://github.com/jutaipal/autoseed_graph && cd autoseed_graph
 pip install ".[test,examples]"     # + pytest, pandas, pyarrow, scipy, pyjaspar
-cd tests && python -m pytest -q    # about 1.5 minutes
+cd tests && python -m pytest -q    # about 4 minutes on 2 cores
 ```
 
 The C core (`autoseed_graph.fastmotifs`) is built at install time with OpenMP if available,
@@ -112,7 +122,9 @@ directed and undirected graphs. The script uses the C null graphs when the C cor
 | `--score` | `ratio` finds rare, strongly enriched motifs (good for regulatory networks); `excess` favours abundant ones and can pick ubiquitous fan-outs |
 | `--n-null`, `--z-min` | many fragment types are tested, so a few pass z >= 3 by chance. In the synthetic test above, 20 nulls and z >= 3 give 5 spurious maxima, 50 nulls give 2 (z 3.0-3.1), and 50 nulls with z >= 4 give only the planted motif; but z >= 4 also removes the real, modest E. coli feed-forward loop (z about 4). Use 50+ nulls, z >= 4 for screening, and treat motifs near the threshold as candidates; replicate data (e.g. two experiments, or left and right brain) is the best check |
 | `--rounds` | keep-features rounds: each round freezes the occurrences of the motifs found so far, so motifs that were neighbours of a stronger motif can appear |
-| null model | degree-preserving within edge-label groups by default; `--null reciprocal` (directed, no edge labels) keeps mutual pairs, which matters when mutual regulation is common |
+| null model | degree-preserving within edge-label groups by default; `--group-labels` also keeps type-to-type wiring (e.g. TF -> TF vs TF -> gene), recommended when node types have different roles; `--null reciprocal` (directed, no edge labels) keeps mutual pairs |
+| `--collapse-twins` | merge structural twins first; recommended for gene-level regulatory networks, where operon genes are exact copies of each other |
+| `--families` | `all3`: repeated-unit families for every 3-node motif with enough support; `maxima`: for the local maxima found. Written to `<out>.families.csv` (motif, core, repeated role, size n, observed and expected cores) |
 
 From Python:
 
@@ -160,6 +172,24 @@ removed (self-loops are not modelled). Results:
   loop (B activates A and C, A represses C): 26 vs 14.9 (z 2.8).
 - Unsigned, against nulls that keep mutual pairs, the feed-forward loop is 2.0x enriched (2,055 vs
   1,044 node sets), the classic result of Shen-Orr et al. 2002.
+
+With twins collapsed, type-to-type wiring kept in the nulls, and families:
+
+```bash
+python examples/mine_graph.py --nodes ecoli_nodes.csv --node-id gene --edges ecoli_edges.csv \
+    --edge-label sign --group-labels --collapse-twins --k-max 4 --n-null 50 --support mni --score ratio \
+    --min-count 10 --z-min 3 --rounds 2 --families all3 --family-n-max 40 --out ecoli_motifs.csv  # ~1 min
+```
+
+- Collapsing merges 2,753 nodes into 1,222 (the largest group: 150 genes with identical regulators).
+- Round 1: the coherent feed-forward loop, 38 vs 18.0 (z 4.6); at 4 nodes, two TFs (one repressing, one
+  activating) regulating the same two TFs that form a cascade (17 vs 4.3). Round 2: the incoherent type-1
+  loop, 26 vs 13.2 (z 3.4), now above z 3.
+- Families: pairs of distinct genes activated by at least 4 shared TFs, 38 vs 1.1 (repressed by at least 4
+  shared TFs, 19 vs 0.5): the dense overlapping regulons of Shen-Orr et al. 2002. Feed-forward loops
+  B -> C repressed together by at least 3 TFs: 10 vs 0.3.
+- Without collapsing, the top family is two genes activated by the same 5+ TFs (69 vs 0.1), mostly genes
+  of one operon, which share every regulator.
 
 ### Human, CollecTRI
 
@@ -267,13 +297,18 @@ and C3 on the other. T5 shows the same with Tm9 on one side and Tm1/Tm2 toward t
   subgraphs of *C. elegans* are about 90 million). Use `grow` from small seeds.
 - Edge labels: nonzero integers in -128..127 (`mine_graph.py` codes any values as 1..127). Node
   labels: at most 65,535 distinct values. Self-loops (autoregulation) are ignored.
+- Local maxima are computed with C canonical forms (`fastmotifs.local_maxima`; 70,000 fragment types
+  in under a second).
 - Null graphs: the C versions take about 0.3 s on 120,000 edges, most of it the Python `group`
   function called once per edge; `permuted_labels` is Python only (seconds per null). The example
   scripts other than `mine_graph.py` use the Python nulls that produced the numbers shown.
 - With `support="sets"` (the default in the Python API), a motif built around one hub or one hub
   pair can have a huge count from a single instance; use `support="mni"`.
 - Local maxima above the starting size are greedy (among grown candidates); `permuted_labels`, the
-  graph neighbour rule and minimum-image scoring with these nulls have no established benchmark.
+  graph neighbour rule, minimum-image scoring with these nulls and the family scores have no
+  established benchmark.
+- Families: edges among the nodes filling the repeated role are not checked; with `--undirected`,
+  `--group-labels` is not available.
 
 ## References
 

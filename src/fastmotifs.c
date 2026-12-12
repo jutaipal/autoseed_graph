@@ -443,6 +443,121 @@ result_t *extend_rows(int n, const int64_t *nptr, const int32_t *nidx, const int
     return res;
 }
 
+/* Canonical key and orbit of each node for given rows: keys into out (nrows x kl), orbit of row r's
+   node i (smallest canonical position of its orbit) into orb[r * k + i]. */
+void row_orbits(int n, const int64_t *optr, const int32_t *oidx, const int8_t *olab, const uint16_t *lab,
+                const int32_t *rows, int64_t nrows, int k, uint8_t *out, int32_t *orb, int nthreads) {
+    graph_t g; set_graph(&g, n, NULL, NULL, optr, oidx, olab, lab);
+    int kl = 2 * k + k * k;
+    int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
+    #pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t r = 0; r < nrows; r++) {
+        int o[KMAX];
+        raw_key_orb(&g, rows + r * k, k, out + r * kl, o);
+        for (int i = 0; i < k; i++) orb[r * k + i] = o[i];
+    }
+}
+
+/* Repeated-unit (twin) family counts. rows/orb: occurrences of a fragment and the orbit id of each node.
+   The core of an occurrence = its nodes whose orbit is not role_orbit. For every distinct core (node set),
+   m = number of nodes w with label role_label, not in the core, whose edges to every core node c equal
+   (att_out[orbit(c)], att_in[orbit(c)]) (edge c->w, edge w->c; 0 = no edge). Writes m for each distinct
+   core into m_out (first *ncores entries). In-edges: iptr/iidx/ilab (CSR by target). */
+static void sort_small(int32_t *v, int k);
+
+static int8_t in_label(const int64_t *iptr, const int32_t *iidx, const int8_t *ilab, int b, int a) {
+    int64_t lo = iptr[b], hi = iptr[b + 1] - 1;      /* edge a -> b, searched among b's in-edges */
+    while (lo <= hi) { int64_t m = (lo + hi) / 2; if (iidx[m] == a) return ilab[m]; if (iidx[m] < a) lo = m + 1; else hi = m - 1; }
+    return 0;
+}
+
+void twin_counts(int n, const int64_t *optr, const int32_t *oidx, const int8_t *olab,
+                 const int64_t *iptr, const int32_t *iidx, const int8_t *ilab, const uint16_t *lab,
+                 const int32_t *rows, const int32_t *orb, int64_t nrows, int k, int role_orbit,
+                 const int8_t *att_out, const int8_t *att_in, int role_label, int64_t *m_out, int64_t *ncores,
+                 int nthreads) {
+    graph_t g; set_graph(&g, n, NULL, NULL, optr, oidx, olab, lab);
+    int kc = 0;
+    for (int i = 0; i < k; i++) if (orb[i] != role_orbit) kc++;   /* core size (same for every row) */
+    /* distinct cores: hash on sorted core node ids */
+    table_t t; table_init(&t, 4 * KMAX, 1024);
+    int64_t *first = malloc((size_t)(nrows > 0 ? nrows : 1) * sizeof(int64_t)); int64_t nc = 0;
+    for (int64_t r = 0; r < nrows; r++) {
+        int32_t c[KMAX]; int m = 0;
+        for (int i = 0; i < k; i++) if (orb[r * k + i] != role_orbit) c[m++] = rows[r * k + i];
+        sort_small(c, m);
+        uint8_t key[4 * KMAX]; memset(key, 0, sizeof key); memcpy(key, c, 4 * m);
+        int64_t before = t.size;
+        table_add(&t, key, 1);
+        if (t.size > before) first[nc++] = r;
+    }
+    table_free(&t);
+    int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
+    #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
+    for (int64_t q = 0; q < nc; q++) {
+        int64_t r = first[q];
+        int32_t cn[KMAX]; int co[KMAX]; int m = 0;
+        for (int i = 0; i < k; i++) if (orb[r * k + i] != role_orbit) { cn[m] = rows[r * k + i]; co[m] = orb[r * k + i]; m++; }
+        int s = -1;
+        for (int i = 0; i < m; i++) if (att_out[co[i]] || att_in[co[i]]) { s = i; break; }
+        int64_t cnt = 0;
+        if (s >= 0) {
+            int use_out = att_out[co[s]] != 0;
+            int64_t lo = use_out ? optr[cn[s]] : iptr[cn[s]], hi = use_out ? optr[cn[s] + 1] : iptr[cn[s] + 1];
+            for (int64_t p = lo; p < hi; p++) {
+                int32_t w = use_out ? oidx[p] : iidx[p];
+                int8_t l = use_out ? olab[p] : ilab[p];
+                if (l != (use_out ? att_out[co[s]] : att_in[co[s]]) || lab[w] != role_label) continue;
+                int ok = 1;
+                for (int i = 0; i < m && ok; i++) {
+                    if (cn[i] == w) { ok = 0; break; }
+                    if (edge_label(&g, cn[i], w) != att_out[co[i]] || in_label(iptr, iidx, ilab, cn[i], w) != att_in[co[i]]) ok = 0;
+                }
+                cnt += ok;
+            }
+        }
+        m_out[q] = cnt;
+    }
+    (void)kc;
+    *ncores = nc;
+    free(first);
+}
+
+/* Neighbour-group keys for local maxima (same groups as graph_motifs.local_maxima). For fragment i (labels
+   lab[i*k..], adjacency A[i*k*k..]) and node v: sub_out = canonical key with v's label replaced by the
+   wildcard 65535 (substitution group); del_out = canonical key of the fragment without v, del_ok = 1 if that
+   remainder is weakly connected (node-swap group). Key lengths: kl = 2k + k*k, kl1 = 2(k-1) + (k-1)^2. */
+void neighbour_keys(int nkeys, int k, const uint16_t *lab, const int8_t *A, uint8_t *sub_out, uint8_t *del_out,
+                    uint8_t *del_ok, int nthreads) {
+    int kl = 2 * k + k * k, k1 = k - 1, kl1 = 2 * k1 + k1 * k1;
+    int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
+    #pragma omp parallel for num_threads(nt) schedule(dynamic, 64)
+    for (int i = 0; i < nkeys; i++) {
+        const uint16_t *L = lab + (int64_t)i * k; const int8_t *M = A + (int64_t)i * k * k;
+        for (int v = 0; v < k; v++) {
+            uint16_t L2[KMAX]; memcpy(L2, L, k * sizeof(uint16_t)); L2[v] = 65535;
+            canon(k, L2, M, sub_out + ((int64_t)i * k + v) * kl, NULL);
+            uint8_t *dk = del_out + ((int64_t)i * k + v) * (kl1 > 0 ? kl1 : 1);
+            del_ok[(int64_t)i * k + v] = 0;
+            if (k1 < 1) continue;
+            int rest[KMAX], m = 0;
+            for (int u = 0; u < k; u++) if (u != v) rest[m++] = u;
+            int seen[KMAX] = {0}, stack[KMAX], sp = 0, cnt = 1;     /* weak connectivity of the rest */
+            seen[0] = 1; stack[sp++] = 0;
+            while (sp) {
+                int a = stack[--sp];
+                for (int b = 0; b < m; b++)
+                    if (!seen[b] && (M[rest[a] * k + rest[b]] || M[rest[b] * k + rest[a]])) { seen[b] = 1; stack[sp++] = b; cnt++; }
+            }
+            if (cnt != m) continue;
+            uint16_t L3[KMAX]; int8_t M3[KMAX * KMAX];
+            for (int a = 0; a < m; a++) { L3[a] = L[rest[a]]; for (int b = 0; b < m; b++) M3[a * m + b] = M[rest[a] * k + rest[b]]; }
+            canon(m, L3, M3, dk, NULL);
+            del_ok[(int64_t)i * k + v] = 1;
+        }
+    }
+}
+
 /* Raw keys of given rows into out (nrows x kl bytes, caller-allocated). */
 void raw_keys(int n, const int64_t *optr, const int32_t *oidx, const int8_t *olab, const uint16_t *lab,
               const int32_t *rows, int64_t nrows, int k, uint8_t *out, int nthreads) {
