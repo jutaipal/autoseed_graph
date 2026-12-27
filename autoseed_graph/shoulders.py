@@ -153,7 +153,7 @@ def _canonical_orders_flat(labels, flat, k, limit=256):
 
 
 def _make_canon_cache():
-    """Return a memoised canonicalisation helper (uses pruned C core for symmetric or large k <= KMAX)."""
+    """Return (canon_fn, cache_dict) using pruned C core for symmetric or large k <= KMAX."""
     try:
         from . import fastmotifs as _fm
     except Exception:
@@ -166,7 +166,7 @@ def _make_canon_cache():
         hit = cache.get(raw)
         if hit is not None:
             return hit
-        if _fm is not None and 6 <= k <= kmax and all(0 <= x < 65535 for x in labels):
+        if _fm is not None and 6 <= k <= kmax and all(0 <= x <= 65535 for x in labels):
             cells = _colour_cells(labels, flat, k)
             if k >= 9 or max(len(c) for c in cells) >= 4:
                 res = _fm.canonical_c(labels, np.asarray(flat, dtype=np.int8).reshape(k, k))
@@ -176,7 +176,7 @@ def _make_canon_cache():
         cache[raw] = res
         return res
 
-    return canon
+    return canon, cache
 
 
 def _apply_edits(labels, flat, k, edits, undirected, canon):
@@ -239,7 +239,7 @@ def edit_neighbours(key, edge_vals=(0, 1), node_labels=None, undirected=False, c
     """
     labels, flat = key
     k = len(labels)
-    canon = canon_fn or _make_canon_cache()
+    canon = canon_fn or _make_canon_cache()[0]
     out = set()
     for _, ed in _all_single_edits(labels, flat, k, edge_vals, node_labels, undirected):
         q = _apply_edits(labels, flat, k, (ed,), undirected, canon)
@@ -261,7 +261,7 @@ def parallel_squares(key, edge_vals=(0, 1), node_labels=None, undirected=False, 
     """
     labels, flat = key
     k = len(labels)
-    canon = canon_fn or _make_canon_cache()
+    canon = canon_fn or _make_canon_cache()[0]
     edits = _all_single_edits(labels, flat, k, edge_vals, node_labels, undirected)
     single = []
     for slot, ed in edits:
@@ -495,7 +495,7 @@ def _del_core_key(labels, flat, k, v, canon):
 
 
 def _swap_flanks_for_peak(key_a, key_b, edge_vals, sub_group_labels, undirected, canon,
-                          pos_keys, node_edits):
+                          pos_keys, node_edits, wild_code=WILD):
     """Core-commuting parallel flanks (d -> set(c)) for 1-node-swap uphill peak b of a.
 
     For every shared connected (k-1)-core C = b - v == a - w and core isomorphism aligning
@@ -568,7 +568,9 @@ def _swap_flanks_for_peak(key_a, key_b, edge_vals, sub_group_labels, undirected,
             if node_edits:
                 for u in range(k1):
                     cur = b_lab[u]
-                    gk = _sub_wild_key(b_lab, b_flat, k, u, canon)
+                    wl_b = list(b_lab)
+                    wl_b[u] = wild_code
+                    gk = canon(tuple(wl_b), b_flat, k)
                     for nl in sub_group_labels.get(gk, ()):
                         if nl == cur:
                             continue
@@ -690,56 +692,152 @@ def screen_motifs(
     if node_edits is None:
         node_edits = len(obs_node_labels) > 1
 
-    canon = _make_canon_cache()
+    canon, canon_cache = _make_canon_cache()
     e_slots = _edge_slots(k_size, undirected)
 
-    # Exact wildcard index over pos_keys for O(k) node-label substitution discovery
+    try:
+        from . import fastmotifs as _fm
+    except Exception:
+        _fm = None
+    use_c_batch = (
+        _fm is not None
+        and k_size <= _fm.KMAX
+        and len(pos_keys) >= 16
+        and all(0 <= l < 65535 for l in obs_node_labels)
+        and all(-128 <= e <= 127 for e in edge_vals)
+    )
+    wild_code = 65535 if use_c_batch else WILD
+
+    def _wild_key(lab_t, flat_t, v_pos):
+        wl = list(lab_t)
+        wl[v_pos] = wild_code
+        wlt = tuple(wl)
+        if use_c_batch:
+            hit = canon_cache.get((wlt, flat_t))
+            if hit is not None:
+                return hit
+            res = _fm.canonical_c(wlt, np.asarray(flat_t, dtype=np.int8).reshape(k_size, k_size))
+            canon_cache[(wlt, flat_t)] = res
+            return res
+        return canon(wlt, flat_t, k_size)
+
+    pos_list = list(pos_keys)
     sub_groups = defaultdict(list)
     sub_group_labels = defaultdict(set)
-    if node_edits:
-        for key in pos_keys:
-            lab, flat = key
-            for v in range(k_size):
-                gk = _sub_wild_key(lab, flat, k_size, v, canon)
-                sub_groups[gk].append(key)
-                sub_group_labels[gk].add(lab[v])
-
-    # Exact (k-1)-core index over pos_keys for 1-node-swap neighbours when neighbourhood=="autoseed"
     del_groups = defaultdict(list)
-    if neighbourhood == "autoseed":
-        for key in pos_keys:
-            lab, flat = key
-            for v in range(k_size):
-                ck = _del_core_key(lab, flat, k_size, v, canon)
-                if ck is not None:
-                    del_groups[ck].append(key)
+    sub_key_of = {}
+    del_key_of = {}
 
-    # Build local 1-step neighbourhoods ONLY for positive-excess fragments
-    edit_nb_map = {}
+    if use_c_batch and (node_edits or neighbourhood == "autoseed"):
+        n_pos = len(pos_list)
+        lab_arr = np.ascontiguousarray([k[0] for k in pos_list], np.uint16).reshape(n_pos * k_size)
+        A_arr = np.ascontiguousarray([k[1] for k in pos_list], np.int8).reshape(n_pos * k_size * k_size)
+        kl = 2 * k_size + k_size * k_size
+        kl1 = 2 * (k_size - 1) + (k_size - 1) ** 2
+        sub_out = np.zeros(n_pos * k_size * kl, np.uint8)
+        del_out = np.zeros(n_pos * k_size * max(kl1, 1), np.uint8)
+        ok_out = np.zeros(n_pos * k_size, np.uint8)
+        _fm._L.neighbour_keys(n_pos, k_size, lab_arr, A_arr, sub_out, del_out, ok_out, 0)
+        sub_out = sub_out.reshape(n_pos, k_size, kl)
+        del_out = del_out.reshape(n_pos, k_size, max(kl1, 1))
+        ok_out = ok_out.reshape(n_pos, k_size)
+        dec_sub_cache = {}
+        for j, key in enumerate(pos_list):
+            lab_k = key[0]
+            if node_edits:
+                for v in range(k_size):
+                    sb = sub_out[j, v].tobytes()
+                    gk = dec_sub_cache.get(sb)
+                    if gk is None:
+                        gk = _fm._decode(sb, k_size)
+                        dec_sub_cache[sb] = gk
+                    sub_key_of[(key, v)] = gk
+                    sub_groups[gk].append(key)
+                    sub_group_labels[gk].add(lab_k[v])
+            if neighbourhood == "autoseed":
+                for v in range(k_size):
+                    if ok_out[j, v]:
+                        dk = del_out[j, v].tobytes()
+                        del_key_of[(key, v)] = dk
+                        del_groups[dk].append(key)
+                    else:
+                        del_key_of[(key, v)] = None
+    else:
+        if node_edits:
+            for key in pos_list:
+                lab, flat = key
+                for v in range(k_size):
+                    gk = _sub_wild_key(lab, flat, k_size, v, canon)
+                    sub_key_of[(key, v)] = gk
+                    sub_groups[gk].append(key)
+                    sub_group_labels[gk].add(lab[v])
+        if neighbourhood == "autoseed":
+            for key in pos_list:
+                lab, flat = key
+                for v in range(k_size):
+                    ck = _del_core_key(lab, flat, k_size, v, canon)
+                    del_key_of[(key, v)] = ck
+                    if ck is not None:
+                        del_groups[ck].append(key)
+
+    edit_nb_map = {key: set() for key in pos_list}
+    if use_c_batch:
+        raw_pairs = []
+        seen_raw = set()
+        raw_to_srcs = defaultdict(list)
+        for key in pos_list:
+            lab, flat = key
+            for u, v in e_slots:
+                cur = flat[u * k_size + v]
+                for val in edge_vals:
+                    if val == cur:
+                        continue
+                    nflat = list(flat)
+                    nflat[u * k_size + v] = val
+                    if undirected:
+                        nflat[v * k_size + u] = val
+                    if val == 0 and cur != 0 and not _weakly_connected_flat(nflat, k_size):
+                        continue
+                    raw = (lab, tuple(nflat))
+                    raw_to_srcs[raw].append(key)
+                    if raw not in seen_raw:
+                        seen_raw.add(raw)
+                        raw_pairs.append(raw)
+        if raw_pairs:
+            b_lab = np.asarray([p[0] for p in raw_pairs], dtype=np.uint16)
+            b_A = np.asarray([p[1] for p in raw_pairs], dtype=np.int8)
+            c_keys = _fm.canonical_many(b_lab, b_A)
+            for raw, ck in zip(raw_pairs, c_keys):
+                canon_cache[raw] = ck
+                if ck in pos_keys:
+                    for src in raw_to_srcs[raw]:
+                        if ck != src:
+                            edit_nb_map[src].add(ck)
+    else:
+        for key in pos_list:
+            lab, flat = key
+            enbs = edit_nb_map[key]
+            for u, v in e_slots:
+                cur = flat[u * k_size + v]
+                for val in edge_vals:
+                    if val == cur:
+                        continue
+                    q = _apply_edits(lab, flat, k_size, (("e", u, v, val),), undirected, canon)
+                    if q is not None and q != key and q in pos_keys:
+                        enbs.add(q)
+
     nb_map = {}
-    for key in pos_keys:
-        lab, flat = key
-        enbs = set()
-        for u, v in e_slots:
-            cur = flat[u * k_size + v]
-            for val in edge_vals:
-                if val == cur:
-                    continue
-                q = _apply_edits(lab, flat, k_size, (("e", u, v, val),), undirected, canon)
-                if q is not None and q != key and q in pos_keys:
-                    enbs.add(q)
+    for key in pos_list:
+        enbs = edit_nb_map[key]
         if node_edits:
             for v in range(k_size):
-                gk = _sub_wild_key(lab, flat, k_size, v, canon)
-                for q in sub_groups[gk]:
+                for q in sub_groups[sub_key_of[(key, v)]]:
                     if q != key:
                         enbs.add(q)
-        edit_nb_map[key] = enbs
-
         if neighbourhood == "autoseed":
             anbs = set(enbs)
             for v in range(k_size):
-                ck = _del_core_key(lab, flat, k_size, v, canon)
+                ck = del_key_of[(key, v)]
                 if ck is not None:
                     for q in del_groups[ck]:
                         if q != key:
@@ -839,7 +937,7 @@ def screen_motifs(
                 for v in range(k_size):
                     cur = d_lab[v]
                     slot = ("n", v)
-                    gk_d = _sub_wild_key(d_lab, d_flat, k_size, v, canon)
+                    gk_d = _wild_key(d_lab, d_flat, v)
                     for nl in sub_group_labels.get(gk_d, ()):
                         if nl == cur:
                             continue
@@ -932,7 +1030,7 @@ def screen_motifs(
                 for v in range(k_size):
                     cur = lab[v]
                     slot = ("n", v)
-                    gk_sub = _sub_wild_key(lab, flat, k_size, v, canon)
+                    gk_sub = sub_key_of[(key, v)]
                     for nl in sub_group_labels.get(gk_sub, ()):
                         if nl == cur:
                             continue
@@ -1028,7 +1126,7 @@ def screen_motifs(
                         if sj == si:
                             continue
                         cur = lab[v]
-                        gk_b = _sub_wild_key(nlab_b_t, nflat_b_t, k_size, v, canon)
+                        gk_b = _wild_key(nlab_b_t, nflat_b_t, v)
                         for nl in sub_group_labels.get(gk_b, ()):
                             if nl == cur:
                                 continue
@@ -1091,7 +1189,7 @@ def screen_motifs(
                         continue
                     d_map = _swap_flanks_for_peak(
                         key, b_peak, edge_vals, sub_group_labels, undirected, canon,
-                        pos_keys, node_edits,
+                        pos_keys, node_edits, wild_code=wild_code,
                     )
                     if d_map:
                         _eval_flank_map(b_peak, d_map, "swap_pool", "swap_loo")
@@ -1199,7 +1297,7 @@ def graph_pwm(
     else:
         node_labels = tuple(sorted(set(int(l) for l in node_labels) | set(int(l) for l in labels)))
 
-    canon = _make_canon_cache()
+    canon = _make_canon_cache()[0]
     base_w = max(0.0, float(excess_map.get(key, 0.0)))
 
     # 1) Node-label 1-edit multiplicities & per-node distributions
@@ -1424,7 +1522,7 @@ def core_extensions(
         dec_obs, alpha=alpha, min_count=min_count,
         undirected=undirected, neighbourhood="edit", stats=stats,
     )
-    canon = _make_canon_cache()
+    canon = _make_canon_cache()[0]
     deg_cache = {}
     for bucket in ("peaks", "shoulders", "selected"):
         for r in scr[bucket]:
