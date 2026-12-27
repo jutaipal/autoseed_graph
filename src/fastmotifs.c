@@ -693,6 +693,9 @@ static void sort_small(int32_t *v, int k) {
     for (int i = 1; i < k; i++) { int32_t x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
 }
 
+static int is_weak_conn(const graph_t *g, const int32_t *S, int k);
+static int labels_in_keys(const graph_t *g, const int32_t *S, int k, const uint8_t *keys, int64_t n_keys, int kl);
+
 static result_t *extend_run(const graph_t *g, const int32_t *rows, int64_t nrows, int k, const uint8_t *seed_keys,
                             int64_t n_seed, const uint8_t *allowed, int64_t n_allowed, int64_t min_count, int mode,
                             int support, int nthreads) {
@@ -725,10 +728,13 @@ static result_t *extend_run(const graph_t *g, const int32_t *rows, int64_t nrows
                         int32_t S[KMAX]; int m = 0;
                         for (int i = 0; i < k2; i++) if (i != j) S[m++] = U2[i];
                         if (cmp_rows(S, U, k) >= 0) continue;
+                        if (!labels_in_keys(g, S, k, seed_keys, n_seed, kl)) continue;
+                        if (!is_weak_conn(g, S, k)) continue;
                         raw_key(g, S, k, skey);
                         if (key_in(seed_keys, n_seed, kl, skey)) skip = 1;
                     }
                     if (skip) continue;
+                    if (n_allowed > 0 && !labels_in_keys(g, U2, k2, allowed, n_allowed, kl2)) continue;
                     raw_key_orb(g, U2, k2, key, (mode == 0 && support) ? orb : NULL);
                     if (n_allowed > 0 && !key_in(allowed, n_allowed, kl2, key)) continue;
                     if (mode == 0) {
@@ -806,6 +812,30 @@ static int is_weak_conn(const graph_t *g, const int32_t *S, int k) {
     return cnt == k;
 }
 
+/* Exact O(log n_seed) sorted-label prefilter: first 2*k bytes of every canonical key are the
+   sorted uint16 labels LE, and keys is sorted lexicographically. Skips canon() when no target
+   key has the same node-label multiset. */
+static int labels_in_keys(const graph_t *g, const int32_t *S, int k, const uint8_t *keys, int64_t n_keys, int kl) {
+    uint16_t L[KMAX];
+    for (int i = 0; i < k; i++) {
+        uint16_t x = g->lab[S[i]];
+        int j = i - 1;
+        while (j >= 0 && L[j] > x) { L[j + 1] = L[j]; j--; }
+        L[j + 1] = x;
+    }
+    uint8_t lb[2 * KMAX];
+    for (int i = 0; i < k; i++) { lb[2 * i] = L[i] & 0xff; lb[2 * i + 1] = L[i] >> 8; }
+    int64_t lo = 0, hi = n_keys - 1;
+    int ll = 2 * k;
+    while (lo <= hi) {
+        int64_t m = (lo + hi) / 2;
+        int c = memcmp(keys + m * kl, lb, ll);
+        if (c == 0) return 1;
+        if (c < 0) lo = m + 1; else hi = m - 1;
+    }
+    return 0;
+}
+
 /* Combined exact 1-node (from size kt-1) + 2-node (from size kt-2) connected extension.
    Pass 1 emits every kt-node set containing a seed in seed1 (once, from its smallest seed1).
    Pass 2 emits every kt-node set containing a seed in seed2 and NO seed in seed1 (once, from
@@ -851,11 +881,13 @@ static result_t *extend_multi_run(const graph_t *g, int kt,
                             int32_t S[KMAX]; int m = 0;
                             for (int i = 0; i < kt; i++) if (i != j) S[m++] = U2[i];
                             if (cmp_rows(S, U, k1) >= 0) continue;
+                            if (!labels_in_keys(g, S, k1, seed1, n_seed1, kl1)) continue;
                             if (!is_weak_conn(g, S, k1)) continue;
                             raw_key(g, S, k1, skey);
                             if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
                         }
                         if (skip) continue;
+                        if (n_allowed > 0 && !labels_in_keys(g, U2, kt, allowed, n_allowed, kl)) continue;
                         raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
                         if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
                         if (mode == 0) {
@@ -902,6 +934,7 @@ static result_t *extend_multi_run(const graph_t *g, int kt,
                             for (int q = 0; q < kt && !skip; q++) {
                                 int32_t S[KMAX]; int m = 0;
                                 for (int idx = 0; idx < kt; idx++) if (idx != q) S[m++] = U2[idx];
+                                if (!labels_in_keys(g, S, k1, seed1, n_seed1, kl1)) continue;
                                 if (!is_weak_conn(g, S, k1)) continue;
                                 raw_key(g, S, k1, skey);
                                 if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
@@ -912,11 +945,13 @@ static result_t *extend_multi_run(const graph_t *g, int kt,
                                 int32_t T[KMAX]; int m = 0;
                                 for (int idx = 0; idx < kt; idx++) if (idx != q1 && idx != q2) T[m++] = U2[idx];
                                 if (cmp_rows(T, U, k2) >= 0) continue;
+                                if (!labels_in_keys(g, T, k2, seed2, n_seed2, kl2)) continue;
                                 if (!is_weak_conn(g, T, k2)) continue;
                                 raw_key(g, T, k2, skey);
                                 if (key_in(seed2, n_seed2, kl2, skey)) skip = 1;
                             }
                         if (skip) continue;
+                        if (n_allowed > 0 && !labels_in_keys(g, U2, kt, allowed, n_allowed, kl)) continue;
                         raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
                         if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
                         if (mode == 0) {
@@ -938,6 +973,7 @@ static result_t *extend_multi_run(const graph_t *g, int kt,
                             for (int q = 0; q < kt && !skip; q++) {
                                 int32_t S[KMAX]; int m = 0;
                                 for (int idx = 0; idx < kt; idx++) if (idx != q) S[m++] = U2[idx];
+                                if (!labels_in_keys(g, S, k1, seed1, n_seed1, kl1)) continue;
                                 if (!is_weak_conn(g, S, k1)) continue;
                                 raw_key(g, S, k1, skey);
                                 if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
@@ -948,11 +984,13 @@ static result_t *extend_multi_run(const graph_t *g, int kt,
                                 int32_t T[KMAX]; int m = 0;
                                 for (int idx = 0; idx < kt; idx++) if (idx != q1 && idx != q2) T[m++] = U2[idx];
                                 if (cmp_rows(T, U, k2) >= 0) continue;
+                                if (!labels_in_keys(g, T, k2, seed2, n_seed2, kl2)) continue;
                                 if (!is_weak_conn(g, T, k2)) continue;
                                 raw_key(g, T, k2, skey);
                                 if (key_in(seed2, n_seed2, kl2, skey)) skip = 1;
                             }
                         if (skip) continue;
+                        if (n_allowed > 0 && !labels_in_keys(g, U2, kt, allowed, n_allowed, kl)) continue;
                         raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
                         if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
                         if (mode == 0) {

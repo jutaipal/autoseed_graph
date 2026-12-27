@@ -404,7 +404,7 @@ def _ext_multi(fn, g, kt, rows1, seed1, n_seed1, rows2, seed2, n_seed2, allowed,
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0, threads=0,
          n_parts=1, score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
-         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1):
+         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1, on_level=None):
     """Same as graph_motifs.grow (identical results). With shoulders=False (default), data
     fragments below min_count and null fragments absent from the data are never transferred to
     Python. With shoulders=True, all fragments in data and nulls are counted symmetrically so
@@ -481,6 +481,8 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
             enc = {v: b for b, v in dec.items()}
             res[k] = [(key, s, obs[enc[key]], exp.get(enc[key], 0) / n_null) for key, s in maxima]
             seeds = [enc[key] for key, _ in maxima]
+        if on_level is not None:
+            on_level(k, res[k], details.get(k))
         if k == k_max:
             break
         if seeds:
