@@ -153,11 +153,12 @@ def _canonical_orders_flat(labels, flat, k, limit=256):
 
 
 def _make_canon_cache():
-    """Return a memoised canonicalisation helper (uses C core for highly symmetric k <= 10)."""
+    """Return a memoised canonicalisation helper (uses pruned C core for symmetric or large k <= KMAX)."""
     try:
         from . import fastmotifs as _fm
     except Exception:
         _fm = None
+    kmax = getattr(_fm, "KMAX", 0) if _fm is not None else 0
     cache = {}
 
     def canon(labels, flat, k):
@@ -165,9 +166,9 @@ def _make_canon_cache():
         hit = cache.get(raw)
         if hit is not None:
             return hit
-        if _fm is not None and 6 <= k <= 10 and all(0 <= x < 65535 for x in labels):
+        if _fm is not None and 6 <= k <= kmax and all(0 <= x < 65535 for x in labels):
             cells = _colour_cells(labels, flat, k)
-            if max(len(c) for c in cells) >= 5:
+            if k >= 9 or max(len(c) for c in cells) >= 4:
                 res = _fm.canonical_c(labels, np.asarray(flat, dtype=np.int8).reshape(k, k))
                 cache[raw] = res
                 return res
@@ -287,6 +288,129 @@ def parallel_squares(key, edge_vals=(0, 1), node_labels=None, undirected=False, 
     return sq2, flanks_by_b
 
 
+class StreamingNullStats:
+    """Memory-bounded streaming accumulator for exact integer excess and stratified
+    empirical-null max-statistics.
+
+    Call ``add_row(r, counts_dict)`` for row ``r = 0`` (observed) and ``r = 1..n_null``
+    (each null graph, which may be discarded immediately afterwards), then ``finalize()``
+    to obtain the exact same stats dict as ``empirical_null_stats``.
+    """
+
+    def __init__(self, n_null, strata_cuts=_DEFAULT_STRATA_CUTS):
+        if int(n_null) < 1:
+            raise ValueError("n_null must be >= 1")
+        self.n_null = int(n_null)
+        self.strata_cuts = tuple(int(c) for c in strata_cuts)
+        self.key_to_idx = {}
+        self.keys = []
+        self._k_chunks = []
+        self._v_chunks = []
+        self._r_chunks = []
+
+    def add_row(self, row_idx, counts):
+        """Stream one count dict (row 0 = observed, 1..n_null = null draws) into compact NumPy chunks."""
+        if not counts:
+            return
+        k2i = self.key_to_idx
+        keys = self.keys
+        rk = []
+        rv = []
+        for k, v in counts.items():
+            vi = int(v)
+            if vi <= 0:
+                continue
+            kid = k2i.get(k)
+            if kid is None:
+                kid = len(keys)
+                k2i[k] = kid
+                keys.append(k)
+            rk.append(kid)
+            rv.append(vi)
+        if rk:
+            self._k_chunks.append(np.asarray(rk, dtype=np.int64))
+            self._v_chunks.append(np.asarray(rv, dtype=np.int64))
+            self._r_chunks.append(np.full(len(rk), int(row_idx), dtype=np.int32))
+
+    def finalize(self):
+        """Compute exact totals, excess numerators, strata, maxima, sigma, and phi_trim."""
+        draws = self.n_null
+        n_rows = draws + 1
+        n_bins = len(self.strata_cuts) + 1
+        m = len(self.keys)
+        if m == 0:
+            return dict(
+                keys=[],
+                key_to_idx={},
+                n_null=draws,
+                obs=np.empty(0, dtype=np.int64),
+                totals=np.empty(0, dtype=np.int64),
+                excess_num=np.empty(0, dtype=np.int64),
+                groups=np.empty(0, dtype=np.int8),
+                strata=0,
+                maxima=np.zeros((n_bins, n_rows), dtype=np.int64),
+                sigma=np.empty(0, dtype=np.float64),
+                phi_trim=np.empty(0, dtype=np.float64),
+            )
+
+        ak = np.concatenate(self._k_chunks)
+        av = np.concatenate(self._v_chunks)
+        ar = np.concatenate(self._r_chunks)
+        self._k_chunks.clear()
+        self._v_chunks.clear()
+        self._r_chunks.clear()
+
+        totals = np.zeros(m, dtype=np.int64)
+        np.add.at(totals, ak, av)
+        sum_sq = np.zeros(m, dtype=np.float64)
+        np.add.at(sum_sq, ak, av.astype(np.float64) ** 2)
+        max_v = np.zeros(m, dtype=np.int64)
+        np.maximum.at(max_v, ak, av)
+
+        obs = np.zeros(m, dtype=np.int64)
+        obs_mask = ar == 0
+        if obs_mask.any():
+            obs[ak[obs_mask]] = av[obs_mask]
+        excess_num = obs * n_rows - totals  # exact D * obs - sum(nulls)
+
+        groups = np.zeros(m, dtype=np.int8)
+        for cut in self.strata_cuts:
+            groups += (totals >= cut * n_rows).astype(np.int8)
+        strata = int(len(np.unique(groups)))
+
+        ent_z = av * n_rows - totals[ak]
+        maxima = np.zeros((n_bins, n_rows), dtype=np.int64)
+        np.maximum.at(maxima, (groups[ak], ar), ent_z)
+
+        # Exact pooled RMS of Z_{r, k} = (D + 1) * H_{r, k} - T_k across all D + 1 rows
+        var_z = np.maximum(0.0, float(n_rows) * sum_sq - totals.astype(np.float64) ** 2)
+        sigma = np.sqrt(var_z)
+
+        # Permutation-invariant leave-max-out dispersion estimate over the remaining D rows
+        t1 = (totals - max_v).astype(np.float64)
+        sq1 = sum_sq - max_v.astype(np.float64) ** 2
+        phi_trim = np.ones(m, dtype=np.float64)
+        if draws > 1:
+            pos = t1 > 0.0
+            mu1 = t1[pos] / draws
+            v1 = np.maximum(0.0, (sq1[pos] - (t1[pos] ** 2) / draws) / (draws - 1))
+            phi_trim[pos] = np.maximum(1.0, v1 / mu1)
+
+        return dict(
+            keys=self.keys,
+            key_to_idx=self.key_to_idx,
+            n_null=draws,
+            obs=obs,
+            totals=totals,
+            excess_num=excess_num,
+            groups=groups,
+            strata=strata,
+            maxima=maxima,
+            sigma=sigma,
+            phi_trim=phi_trim,
+        )
+
+
 def empirical_null_stats(obs_counts, null_counts, strata_cuts=_DEFAULT_STRATA_CUTS):
     """Vectorised exact integer excess and stratified empirical-null max-statistics.
 
@@ -306,101 +430,13 @@ def empirical_null_stats(obs_counts, null_counts, strata_cuts=_DEFAULT_STRATA_CU
     strata, maxima, sigma, phi_trim.
     """
     null_list = list(null_counts)
-    draws = len(null_list)
-    if draws < 1:
+    if len(null_list) < 1:
         raise ValueError("null_counts must contain at least 1 null count dict")
-    n_rows = draws + 1
-    n_bins = len(strata_cuts) + 1
-
-    key_to_idx = {}
-    keys = []
-    ak_list = []
-    av_list = []
-    ar_list = []
-    for r, cnt in enumerate([obs_counts, *null_list]):
-        for k, v in cnt.items():
-            vi = int(v)
-            if vi <= 0:
-                continue
-            kid = key_to_idx.get(k)
-            if kid is None:
-                kid = len(keys)
-                key_to_idx[k] = kid
-                keys.append(k)
-            ak_list.append(kid)
-            av_list.append(vi)
-            ar_list.append(r)
-
-    m = len(keys)
-    if m == 0:
-        return dict(
-            keys=[],
-            key_to_idx={},
-            n_null=draws,
-            obs=np.empty(0, dtype=np.int64),
-            totals=np.empty(0, dtype=np.int64),
-            excess_num=np.empty(0, dtype=np.int64),
-            groups=np.empty(0, dtype=np.int8),
-            strata=0,
-            maxima=np.zeros((n_bins, n_rows), dtype=np.int64),
-            sigma=np.empty(0, dtype=np.float64),
-            phi_trim=np.empty(0, dtype=np.float64),
-        )
-
-    ak = np.asarray(ak_list, dtype=np.int64)
-    av = np.asarray(av_list, dtype=np.int64)
-    ar = np.asarray(ar_list, dtype=np.int32)
-    del ak_list, av_list, ar_list
-
-    totals = np.zeros(m, dtype=np.int64)
-    np.add.at(totals, ak, av)
-    sum_sq = np.zeros(m, dtype=np.float64)
-    np.add.at(sum_sq, ak, av.astype(np.float64) ** 2)
-    max_v = np.zeros(m, dtype=np.int64)
-    np.maximum.at(max_v, ak, av)
-
-    obs = np.zeros(m, dtype=np.int64)
-    obs_mask = ar == 0
-    if obs_mask.any():
-        obs[ak[obs_mask]] = av[obs_mask]
-    excess_num = obs * n_rows - totals  # exact D * obs - sum(nulls)
-
-    groups = np.zeros(m, dtype=np.int8)
-    for cut in strata_cuts:
-        groups += (totals >= int(cut) * n_rows).astype(np.int8)
-    strata = int(len(np.unique(groups)))
-
-    ent_z = av * n_rows - totals[ak]
-    maxima = np.zeros((n_bins, n_rows), dtype=np.int64)
-    np.maximum.at(maxima, (groups[ak], ar), ent_z)
-
-    # Exact pooled RMS of Z_{r, k} = (D + 1) * H_{r, k} - T_k across all D + 1 rows
-    var_z = np.maximum(0.0, float(n_rows) * sum_sq - totals.astype(np.float64) ** 2)
-    sigma = np.sqrt(var_z)
-
-    # Permutation-invariant leave-max-out dispersion estimate over the remaining D rows
-    t1 = (totals - max_v).astype(np.float64)
-    sq1 = sum_sq - max_v.astype(np.float64) ** 2
-    phi_trim = np.ones(m, dtype=np.float64)
-    if draws > 1:
-        pos = t1 > 0.0
-        mu1 = t1[pos] / draws
-        v1 = np.maximum(0.0, (sq1[pos] - (t1[pos] ** 2) / draws) / (draws - 1))
-        phi_trim[pos] = np.maximum(1.0, v1 / mu1)
-
-    return dict(
-        keys=keys,
-        key_to_idx=key_to_idx,
-        n_null=draws,
-        obs=obs,
-        totals=totals,
-        excess_num=excess_num,
-        groups=groups,
-        strata=strata,
-        maxima=maxima,
-        sigma=sigma,
-        phi_trim=phi_trim,
-    )
+    acc = StreamingNullStats(len(null_list), strata_cuts=strata_cuts)
+    acc.add_row(0, obs_counts)
+    for r, cnt in enumerate(null_list, start=1):
+        acc.add_row(r, cnt)
+    return acc.finalize()
 
 
 def fixed_size_peaks(scores, nb_map):
@@ -551,7 +587,7 @@ def _swap_flanks_for_peak(key_a, key_b, edge_vals, sub_group_labels, undirected,
 
 def screen_motifs(
     obs_counts,
-    null_counts,
+    null_counts=None,
     alpha=0.05,
     alpha_skirt=None,
     min_count=1,
@@ -562,6 +598,7 @@ def screen_motifs(
     node_edits=None,
     eval_all_threshold=2000,
     prefilter_p=0.15,
+    stats=None,
 ):
     """Calibrated fixed-size peak and multiplicative parallel-slope shoulder screen.
 
@@ -615,7 +652,10 @@ def screen_motifs(
     if alpha_skirt is None:
         alpha_skirt = alpha
 
-    stats = empirical_null_stats(obs_counts, null_counts, strata_cuts=strata_cuts)
+    if stats is None:
+        if null_counts is None:
+            raise ValueError("provide either null_counts or precomputed stats")
+        stats = empirical_null_stats(obs_counts, null_counts, strata_cuts=strata_cuts)
     draws = stats["n_null"]
     key_to_idx = stats["key_to_idx"]
     totals_arr = stats["totals"]
@@ -1096,3 +1136,307 @@ def screen_motifs(
         key=lambda r: (-r["residual"], -r["excess"], r["key"]),
     )
     return dict(peaks=peak_records, shoulders=shoulder_records, selected=selected, stats=stats)
+
+
+# ---------------------------------------------------------------- Graph-PWM (probabilistic motif model)
+
+def _shannon_ic(probs):
+    """Information content in bits: log2(K) - H(p) for a K-category distribution."""
+    n = len(probs)
+    if n <= 1:
+        return 0.0
+    h = 0.0
+    for p in probs.values():
+        if p > 0.0:
+            h -= p * math.log2(p)
+    return max(0.0, math.log2(n) - h)
+
+
+def graph_pwm(
+    key,
+    excess_map,
+    edge_vals=None,
+    node_labels=None,
+    undirected=False,
+    exclude_keys=None,
+    pseudo=0.0,
+    label_list=None,
+):
+    """Build an AutoSeed-style probabilistic graph motif (Graph-PWM) from a seed and its
+    1-edit neighbourhood, with exact Orbit-Stabilizer multiplicity correction.
+
+    For each node slot v and each edge slot (u, v), estimates the multinomial probability
+    of every node label / edge state from the positive excess counts of ``key`` and its
+    1-edit neighbours, dividing each neighbour's excess by the number of equivalent edits
+    on ``key`` that map to that canonical neighbour (exact for symmetric motifs).
+
+    Any neighbour in ``exclude_keys`` (e.g. another peak or a detected rare shoulder) is
+    excluded from the seed's degeneracy model so distinct adjacent motifs are not merged.
+
+    Returns dict with keys: key, node_probs, edge_probs, obligatory_edges, node_ic,
+    edge_ic, total_ic, base_excess, and (if label_list is given) labels.
+    """
+    labels, flat = key
+    k = len(labels)
+    excl = set(exclude_keys) if exclude_keys else set()
+    excl.discard(key)
+
+    if edge_vals is None:
+        ev = {0} | {int(e) for e in flat if e != 0}
+        for kk in excess_map:
+            if len(kk[0]) == k:
+                ev.update(int(e) for e in kk[1] if e != 0)
+        edge_vals = tuple(sorted(ev))
+    else:
+        edge_vals = tuple(sorted({0} | {int(e) for e in edge_vals} | {int(e) for e in flat if e != 0}))
+
+    if node_labels is None:
+        nl_set = set(int(l) for l in labels)
+        for kk in excess_map:
+            if len(kk[0]) == k:
+                nl_set.update(int(l) for l in kk[0])
+        node_labels = tuple(sorted(nl_set))
+    else:
+        node_labels = tuple(sorted(set(int(l) for l in node_labels) | set(int(l) for l in labels)))
+
+    canon = _make_canon_cache()
+    base_w = max(0.0, float(excess_map.get(key, 0.0)))
+
+    # 1) Node-label 1-edit multiplicities & per-node distributions
+    node_targets = {}
+    node_mult = defaultdict(int)
+    for v in range(k):
+        cur = labels[v]
+        for nl in node_labels:
+            if nl == cur:
+                continue
+            q = _apply_edits(labels, flat, k, (("n", v, nl),), undirected, canon)
+            if q is not None and q != key:
+                node_targets[(v, nl)] = q
+                node_mult[q] += 1
+
+    node_probs = []
+    node_ic = []
+    for v in range(k):
+        cur = labels[v]
+        weights = {}
+        for nl in node_labels:
+            if nl == cur:
+                weights[nl] = base_w + pseudo
+            else:
+                q = node_targets.get((v, nl))
+                if q is None or q in excl:
+                    weights[nl] = pseudo
+                else:
+                    weights[nl] = max(0.0, float(excess_map.get(q, 0.0))) / node_mult[q] + pseudo
+        tot = sum(weights.values())
+        if tot > 0.0:
+            probs = {nl: w / tot for nl, w in weights.items()}
+        else:
+            probs = {nl: (1.0 if nl == cur else 0.0) for nl in node_labels}
+        node_probs.append(probs)
+        node_ic.append(_shannon_ic(probs))
+
+    # 2) Edge-slot 1-edit multiplicities & per-edge distributions
+    e_slots = _edge_slots(k, undirected)
+    edge_targets = {}
+    edge_mult = defaultdict(int)
+    obligatory_edges = set()
+    for u, v in e_slots:
+        cur = flat[u * k + v]
+        for ev in edge_vals:
+            if ev == cur:
+                continue
+            q = _apply_edits(labels, flat, k, (("e", u, v, ev),), undirected, canon)
+            if q is None:
+                if ev == 0 and cur != 0:
+                    obligatory_edges.add((u, v))
+            elif q != key:
+                edge_targets[(u, v, ev)] = q
+                edge_mult[q] += 1
+
+    edge_probs = {}
+    edge_ic = {}
+    for u, v in e_slots:
+        cur = flat[u * k + v]
+        weights = {}
+        for ev in edge_vals:
+            if ev == cur:
+                weights[ev] = base_w + pseudo
+            else:
+                q = edge_targets.get((u, v, ev))
+                if q is None or q in excl:
+                    weights[ev] = 0.0 if (ev == 0 and (u, v) in obligatory_edges) else pseudo
+                else:
+                    weights[ev] = max(0.0, float(excess_map.get(q, 0.0))) / edge_mult[q] + pseudo
+        tot = sum(weights.values())
+        if tot > 0.0:
+            probs = {ev: w / tot for ev, w in weights.items()}
+        else:
+            probs = {ev: (1.0 if ev == cur else 0.0) for ev in edge_vals}
+        edge_probs[(u, v)] = probs
+        edge_ic[(u, v)] = _shannon_ic(probs)
+
+    out = dict(
+        key=key,
+        node_probs=node_probs,
+        edge_probs=edge_probs,
+        obligatory_edges=obligatory_edges,
+        node_ic=node_ic,
+        edge_ic=edge_ic,
+        total_ic=float(sum(node_ic) + sum(edge_ic.values())),
+        base_excess=base_w,
+    )
+    if label_list is not None:
+        out["labels"] = [label_list[i] for i in labels]
+    return out
+
+
+def graph_pwms(screened, label_list=None, undirected=False, exclude_selected=True, pseudo=0.0):
+    """Build Graph-PWMs for every selected motif (peaks and shoulders) in ``screen_motifs`` output.
+
+    When ``exclude_selected=True`` (default), each motif's PWM excludes all other selected
+    peaks and shoulders from its 1-edit neighbourhood so distinct rare shoulders remain
+    separated from a dominant peak's fuzzy degeneracy model.
+    """
+    selected = screened.get("selected", [])
+    if not selected:
+        return []
+    st = screened["stats"]
+    draws = st["n_null"]
+    excess_map = {k: float(st["excess_num"][i]) / draws
+                  for i, k in enumerate(st["keys"]) if st["excess_num"][i] > 0}
+    sel_keys = {r["key"] for r in selected}
+    out = []
+    for r in selected:
+        excl = (sel_keys - {r["key"]}) if exclude_selected else None
+        pwm = graph_pwm(
+            r["key"], excess_map, undirected=undirected,
+            exclude_keys=excl, pseudo=pseudo, label_list=label_list,
+        )
+        out.append(dict(
+            kind=r["kind"],
+            observed=r["observed"],
+            expected=r["expected"],
+            residual=r["residual"],
+            p=r["p"],
+            **pwm,
+        ))
+    return out
+
+
+# ---------------------------------------------------------------- Seed-centred core extensions
+
+def _added_edge_degree(ext_key, seed_key, undirected, canon):
+    """Maximum number of edges linking an added node v (with ext_key - v == seed_key) to the core."""
+    lab, flat = ext_key
+    k1 = len(lab)
+    k = k1 - 1
+    best = 0
+    for v in range(k1):
+        rest = [u for u in range(k1) if u != v]
+        rflat = tuple(flat[i * k1 + j] for i in rest for j in rest)
+        if not _weakly_connected_flat(rflat, k):
+            continue
+        rlab = tuple(lab[u] for u in rest)
+        if canon(rlab, rflat, k) == seed_key:
+            if undirected:
+                deg = sum(1 for u in rest if flat[v * k1 + u] != 0)
+            else:
+                deg = sum((1 if flat[v * k1 + u] != 0 else 0) + (1 if flat[u * k1 + v] != 0 else 0)
+                          for u in rest)
+            if deg > best:
+                best = deg
+    return best
+
+
+def core_extensions(
+    G,
+    null_graphs,
+    seed_key,
+    label="label",
+    edge_label=None,
+    support="mni",
+    min_count=1,
+    min_added_degree=1,
+    alpha=0.05,
+    undirected=False,
+    threads=0,
+):
+    """Seed-centred local (k+1)-node extension around a single discovered k-node seed.
+
+    Strictly local: collects occurrences of ``seed_key`` in G and null_graphs, streams
+    their (k+1)-node extensions into StreamingNullStats, and screens them in the fixed-core
+    edit hypercube (neighbourhood="edit") with multiplicative parallel-slope shoulders.
+
+    Annotates every extension with ``added_degree`` (number of edges connecting the newly
+    added node to the seed core) and ``is_dangling_leaf`` (added_degree == 1). Setting
+    ``min_added_degree=2`` restricts ``selected`` to closed/multi-edge extensions (excluding
+    1-edge dangling-leaf shadows on small cores).
+    """
+    from . import graph_motifs as _py
+    try:
+        from . import fastmotifs as _fm
+    except Exception:
+        _fm = None
+
+    k = len(seed_key[0])
+    kt = k + 1
+    n_null = len(null_graphs)
+    if n_null < 1:
+        raise ValueError("null_graphs must contain at least 1 null graph")
+
+    label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    acc = StreamingNullStats(n_null)
+    dec_obs = {}
+
+    if _fm is not None and kt <= _fm.KMAX:
+        gs = [_fm._Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
+        kl = 2 * k + k * k
+        sk, ns = _fm._sorted_keys([_fm._key_bytes(seed_key)], kl)
+        dec_cache = {}
+        for r_idx, g in enumerate(gs):
+            rows = _fm._rows(_fm._L.esu_collect(*g.args(), k, sk, ns, threads))
+            raw = _fm._ext(_fm._L.extend_count, g, rows, k, sk, ns, None, 0, 1, threads, support)
+            row_d = {}
+            for b, c in raw.items():
+                dk = dec_cache.get(b)
+                if dk is None:
+                    dk = _fm._decode(b, kt)
+                    dec_cache[b] = dk
+                row_d[dk] = c
+            acc.add_row(r_idx, row_d)
+            if r_idx == 0:
+                dec_obs = row_d
+            del rows, raw, row_d
+    else:
+        for r_idx, H in enumerate([G] + list(null_graphs)):
+            d = _py._prep(H, label, edge_label, label_list)
+            o_seed = _py._enumerate(d, k).get(seed_key, set())
+            ext = _py._extend(d, {seed_key: o_seed}) if o_seed else {}
+            row_d = _py._support(ext, d) if support == "mni" else {kk: len(s) for kk, s in ext.items()}
+            acc.add_row(r_idx, row_d)
+            if r_idx == 0:
+                dec_obs = row_d
+
+    stats = acc.finalize()
+    scr = screen_motifs(
+        dec_obs, alpha=alpha, min_count=min_count,
+        undirected=undirected, neighbourhood="edit", stats=stats,
+    )
+    canon = _make_canon_cache()
+    deg_cache = {}
+    for bucket in ("peaks", "shoulders", "selected"):
+        for r in scr[bucket]:
+            ek = r["key"]
+            deg = deg_cache.get(ek)
+            if deg is None:
+                deg = _added_edge_degree(ek, seed_key, undirected, canon)
+                deg_cache[ek] = deg
+            r["added_degree"] = deg
+            r["is_dangling_leaf"] = (deg == 1)
+    if min_added_degree > 1:
+        scr["selected"] = [r for r in scr["selected"] if r["added_degree"] >= min_added_degree]
+    scr["seed_key"] = seed_key
+    scr["label_list"] = label_list
+    return scr

@@ -1,5 +1,34 @@
 # Changes
 
+## v0.1.5 (2026-12-27)
+
+- **2-node seed extensions (`max_step=2` in `grow`, `--max-step 2` in `mine_graph.py`):**
+  at level `k`, combines exact 1-node extensions of seeds from `k - 1` and 2-node extensions
+  of seeds from `k - 2` in disjoint C passes (`extend_multi_count` / `extend_multi_collect`)
+  sharing one MNI/count table, bridging unenriched `(k - 1)` intermediates (e.g. closed cycles
+  or 2-node cooperative relays suppressed by a competing `(k - 1)` motif). Identical results
+  in C and Python for both `"sets"` and `"mni"`, with `shoulders=False` and `shoulders=True`.
+- **Larger motifs (`KMAX = 16`) & pruned C canonicaliser:**
+  added exact dynamic sub-cell minimum pruning, exact row-by-row sub-cell-refined lower-bound
+  pruning, and exact structural-twin quotient reduction to `canon()` in `src/fastmotifs.c`
+  (preserving exact canonical forms and orbits); raised C core limit from 10 to 16 nodes and
+  exposed OpenMP batch `fastmotifs.canonical_many`.
+- **Memory-bounded streaming null calibration (`StreamingNullStats`):**
+  `fastmotifs.grow(..., shoulders=True)` and `core_extensions` now stream observed and null
+  counts one graph at a time into `StreamingNullStats` (dropping peak count-dict memory from
+  $O(D \cdot M)$ to $O(M)$ for large `n_null`), and `shoulders.py` uses the pruned C
+  canonicaliser up to `KMAX = 16`.
+- **Graph-PWMs (`graph_pwm`, `graph_pwms`):**
+  extracts AutoSeed-style probabilistic graph motifs (per-node label distributions, per-edge
+  state distributions, obligatory bridge edges, and Shannon information content) from each
+  seed and its 1-edit neighbourhood with exact Orbit-Stabilizer multiplicity correction,
+  excluding other selected peaks and shoulders so distinct rare motifs are not merged into a
+  dominant peak's degeneracy model.
+- **Seed-centred local extensions (`core_extensions`):**
+  locally extends a single discovered `k`-node seed by 1 node across observed and null graphs
+  with `added_degree` / `is_dangling_leaf` annotations and optional `min_added_degree=2`
+  filtering to remove 1-edge dangling-leaf shadows on small cores.
+
 ## v0.1.4 (2026-12-27)
 
 - Multiplicative parallel-slope shoulder detection and stratified empirical-null calibration

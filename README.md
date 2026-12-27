@@ -31,16 +31,24 @@ Around this core:
 - **Growing** (`grow`): local maxima at k nodes are extended by one node at a time, re-scored, and
   the local maxima at k+1 kept, like extending a seed. Counts are exact; at k > k0 the maxima are
   taken among the grown candidates only (greedy). Extensions are counted without being stored.
+  Pass `max_step=2` to also test exact 2-node extensions from level `k - 2`, bridging unenriched
+  `(k - 1)`-node intermediates such as cycles or 2-node relays.
 - **Calibrated shoulders** (`shoulders=True`, `screen_motifs`): detects genuine rare motifs lying
   1–2 edits from abundant peaks without subtracting or freezing previously discovered motifs, and
   with no candidate-count cap. Local maxima use exact integer background-corrected excess counts
   (never enrichment ratios), calibrated with a stratified empirical-null max-statistic across the
-  observed and null graphs. Non-peak positive-excess fragments are tested against local
-  multiplicative parallel-slope skirt predictors along commuting edge and node-label edits (with
-  Orbit-Stabilizer conservation, leave-one-out flank guard, and quasi-Poisson overdispersion
-  scaling $\hat{\phi}_{\text{trim}}$). For example, on a signed regulatory graph with both a
-  dominant coherent feed-forward loop and a rarer 1-sign-edit incoherent feed-forward loop,
-  `shoulders=True` recovers both in a single pass.
+  observed and null graphs (streamed one null graph at a time via `StreamingNullStats`). Non-peak
+  positive-excess fragments are tested against local multiplicative parallel-slope skirt predictors
+  along commuting edge and node-label edits (with Orbit-Stabilizer conservation, leave-one-out
+  flank guard, and quasi-Poisson overdispersion scaling $\hat{\phi}_{\text{trim}}$). For example,
+  on a signed regulatory graph with both a dominant coherent feed-forward loop and a rarer
+  1-sign-edit incoherent feed-forward loop, `shoulders=True` recovers both in a single pass.
+- **Graph-PWMs & core extensions** (`graph_pwm`, `graph_pwms`, `core_extensions`): builds
+  AutoSeed-style probabilistic graph motifs (per-node label and per-edge state probabilities with
+  Orbit-Stabilizer multiplicity correction and Shannon IC) from each seed's 1-edit neighbourhood
+  while excluding other selected peaks and shoulders; `core_extensions` locally extends a single
+  seed with `added_degree` / `is_dangling_leaf` diagnostics (`min_added_degree=2` filters out
+  1-edge dangling-leaf shadows on small cores).
 - **Repeated-unit families** (`twin_families`): many motifs come in variable sizes: two TFs sharing
   n targets (bi-fan), a feed-forward loop with n shared outputs, n TFs co-regulating the same genes.
   For a motif and one of its roles whose nodes are structural twins (same label, same edges to the
@@ -133,6 +141,7 @@ directed and undirected graphs. The script uses the C null graphs when the C cor
 | `--n-null`, `--z-min` | many fragment types are tested, so a few pass z >= 3 by chance. In the synthetic test above, 20 nulls and z >= 3 give 5 spurious maxima, 50 nulls give 2 (z 3.0-3.1), and 50 nulls with z >= 4 give only the planted motif; but z >= 4 also removes the real, modest E. coli feed-forward loop (z about 4). Use 50+ nulls, z >= 4 for screening, and treat motifs near the threshold as candidates; replicate data (e.g. two experiments, or left and right brain) is the best check |
 | `--rounds` | keep-features rounds: each round freezes the occurrences of the motifs found so far, so motifs that were neighbours of a stronger motif can appear |
 | `--shoulders`, `--alpha` | calibrated exact-excess local maxima + multiplicative parallel-slope shoulder detection (`--alpha 0.05` default): detects rare 1–2-edit neighbours of abundant motifs in one pass without freezing them, with empirical FWER control; use `--n-null 99` or more (`199` recommended) so the stratified empirical max-statistic has resolution at `alpha = 0.05` |
+| `--max-step` | `1` (default) or `2`: with `2`, `grow` also tests exact 2-node extensions from level `k - 2` to bridge unenriched `(k - 1)` intermediates |
 | null model | degree-preserving within edge-label groups by default; `--group-labels` also keeps type-to-type wiring (e.g. TF -> TF vs TF -> gene), recommended when node types have different roles; `--null reciprocal` (directed, no edge labels) keeps mutual pairs |
 | `--collapse-twins` | merge structural twins first; recommended for gene-level regulatory networks, where operon genes are exact copies of each other |
 | `--families` | `all3`: repeated-unit families for every 3-node motif with enough support; `maxima`: for the local maxima found. Written to `<out>.families.csv` (motif, core, repeated role, size n, observed and expected cores) |
@@ -153,10 +162,11 @@ for key, score, observed, expected in res[3]:
 
 # Calibrated excess maxima + multiplicative parallel-slope shoulders (no feature subtraction):
 nulls = [fm.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(199)]
-res, labels, details = fm.grow(G, nulls, 3, 4, edge_label="sign", min_count=5, support="mni",
-                               shoulders=True, alpha=0.05, return_details=True)
+res, labels, details = fm.grow(G, nulls, 3, 5, edge_label="sign", min_count=5, support="mni",
+                               shoulders=True, alpha=0.05, max_step=2, return_details=True)
 for r in details[3]["selected"]:
     print(r["kind"], r["observed"], r["expected"], r["predicted_skirt"], r["residual"], r["p"])
+pwms = ag.graph_pwms(details[3], label_list=labels)   # probabilistic Graph-PWMs (shoulders kept separate)
 ```
 
 Grid version: `ag.kmer_nd.count_patches(arrays, shape, mask=...)` and
@@ -311,8 +321,9 @@ and C3 on the other. T5 shows the same with Tm9 on one side and Tm1/Tm2 toward t
 
 ## Limits
 
-- Fragment size: at most 10 nodes in the C core; full enumeration grows quickly (all 5-node
-  subgraphs of *C. elegans* are about 90 million). Use `grow` from small seeds.
+- Fragment size: at most 16 nodes in the C core (`KMAX = 16`, with sub-cell-pruned and
+  structural-twin-reduced canonicalisation); full enumeration grows quickly (all 5-node subgraphs
+  of *C. elegans* are about 90 million), so use `grow` from small seeds (`k0 = 3` or `4`).
 - Edge labels: nonzero integers in -128..127 (`mine_graph.py` codes any values as 1..127). Node
   labels: at most 65,535 distinct values. Self-loops (autoregulation) are ignored.
 - Local maxima are computed with C canonical forms (`fastmotifs.local_maxima`; 70,000 fragment types

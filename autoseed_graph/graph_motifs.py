@@ -446,6 +446,44 @@ def _extend(d, occ):
     return child
 
 
+def _extend2(d, occ):
+    """All (k+2)-node connected sets containing an occurrence in occ, grouped by fragment."""
+    lab, out, nbrs = d
+    child = defaultdict(set)
+    seen = set()
+    for sets in occ.values():
+        for U in sets:
+            n1 = sorted(set().union(*(nbrs[u] for u in U)) - U)
+            u_or_n1 = U | set(n1)
+            for i in range(len(n1)):
+                w1 = n1[i]
+                for j in range(i + 1, len(n1)):
+                    U2 = U | {w1, n1[j]}
+                    if U2 not in seen:
+                        seen.add(U2)
+                        child[_key(U2, lab, out)].add(U2)
+            for w1 in n1:
+                for w2 in nbrs[w1]:
+                    if w2 not in u_or_n1:
+                        U2 = U | {w1, w2}
+                        if U2 not in seen:
+                            seen.add(U2)
+                            child[_key(U2, lab, out)].add(U2)
+    return child
+
+
+def _merge_occ(a, b):
+    """Merge two {key: set_of_frozensets} occurrence dicts."""
+    if not a:
+        return b
+    if not b:
+        return a
+    out = defaultdict(set, {k: set(v) for k, v in a.items()})
+    for k, v in b.items():
+        out[k] |= v
+    return out
+
+
 def _score(o, e, pseudo, score, z_min):
     """Fragment score from observed count o and expected count e (mean over nulls).
     ratio:  (o + pseudo) / (e + pseudo).
@@ -461,7 +499,7 @@ def _score(o, e, pseudo, score, z_min):
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0,
          score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
-         undirected=False, neighbourhood="autoseed", return_details=False):
+         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1):
     """Autoseed-style growth of enriched fragments.
 
     Level k0: all connected k0-node fragments are enumerated. At each level, score =
@@ -472,6 +510,11 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     every occurrence of such a fragment contains a seed occurrence), in data and nulls.
     Note: at k > k0 local maxima are taken among these candidates only (greedy).
 
+    With max_step=2, level k also includes all connected 2-node extensions of seeds
+    selected at level k - 2 (bridging unenriched (k - 1)-node intermediates such as
+    cycles or cooperative 2-node relays); growth stops early only when the last
+    max_step consecutive levels produce no seeds.
+
     With shoulders=True, replaces ratio/z_min local-maximum selection with calibrated
     exact-excess local maxima plus multiplicative parallel-slope shoulder detection
     (autoseed_graph.shoulders.screen_motifs) at significance level alpha, without
@@ -480,15 +523,29 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     Returns ({k: [(key, score, obs, expected), ...]}, label_list), or
     (res, label_list, details) when return_details=True.
     """
+    if max_step not in (1, 2):
+        raise ValueError("max_step must be 1 or 2")
     label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
     data = [_prep(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     occ = [_enumerate(d, k0) for d in data]
     n_null = len(null_graphs)
     res = {}
     details = {}
+    seed_occ = {}  # k -> list[dict[key, set[frozenset]]] per graph (only last max_step kept)
     if shoulders:
         from .shoulders import screen_motifs
     for k in range(k0, k_max + 1):
+        if k > k0:
+            s1 = seed_occ.get(k - 1)
+            s2 = seed_occ.get(k - 2) if max_step == 2 else None
+            if s1 is None and s2 is None:
+                break
+            new_occ = []
+            for gi, d in enumerate(data):
+                c1 = _extend(d, s1[gi]) if s1 is not None else {}
+                c2 = _extend2(d, s2[gi]) if s2 is not None else {}
+                new_occ.append(_merge_occ(c1, c2))
+            occ = new_occ
         cnt = (lambda o, d: _support(o, d)) if support == "mni" else (lambda o, d: {key: len(s) for key, s in o.items()})
         obs = cnt(occ[0], data[0])
         if shoulders:
@@ -499,8 +556,6 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
             )
             details[k] = scr
             res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
-            if k == k_max or not scr["selected"]:
-                break
             seeds = {r["key"] for r in scr["selected"]}
         else:
             exp = Counter()
@@ -511,10 +566,16 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
             sc = {key: v for key, v in sc.items() if v is not None}
             maxima = local_maxima(sc)
             res[k] = [(key, s, obs[key], exp.get(key, 0) / n_null) for key, s in maxima]
-            if k == k_max or not maxima:
-                break
             seeds = {key for key, _ in maxima}
-        occ = [_extend(d, {key: o[key] for key in seeds if key in o}) for d, o in zip(data, occ)]
+        if k == k_max:
+            break
+        if seeds:
+            seed_occ[k] = [{key: o[key] for key in seeds if key in o} for o in occ]
+        else:
+            seed_occ[k] = None
+        seed_occ.pop(k - max_step, None)
+        if not seeds and (max_step == 1 or seed_occ.get(k - 1) is None):
+            break
     if return_details:
         return res, label_list, details
     return res, label_list

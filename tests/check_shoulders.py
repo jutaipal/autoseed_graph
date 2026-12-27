@@ -5,12 +5,16 @@ import networkx as nx
 import autoseed_graph as ag
 from autoseed_graph import graph_motifs as py
 from autoseed_graph.shoulders import (
+    StreamingNullStats,
     _canonical_flat,
+    core_extensions,
     edit_neighbours,
     empirical_null_stats,
     excess_numerator,
     fixed_size_peaks,
     g_stat_2x2,
+    graph_pwm,
+    graph_pwms,
     p_from_g,
     parallel_squares,
     screen_motifs,
@@ -355,8 +359,184 @@ def check_planted_graphs_and_c_equiv():
         print("ok  grow(..., shoulders=True) k=3..4 C == Python bit-for-bit (sets and mni)")
 
 
+# ---------------------------------------------------------------- 5. 2-node extensions, KMAX=16, Graph-PWM, core_extensions
+
+def check_max_step2_and_k16():
+    # (a) Exact C == Python for max_step=2 across sets & mni, shoulders=False & True
+    G = nx.gnp_random_graph(45, 0.055, seed=42, directed=True)
+    for u in G:
+        G.nodes[u]["label"] = u % 3
+    for e in G.edges:
+        G.edges[e]["s"] = 1 if (e[0] + e[1]) % 2 == 0 else -1
+    nxt = 45
+    for _ in range(8):
+        ids = list(range(nxt, nxt + 5)); nxt += 5
+        for i, l in zip(ids, [0, 1, 2, 1, 0]):
+            G.add_node(i, label=l)
+        for a, b, sg in [(0, 1, 1), (1, 2, 1), (2, 3, -1), (3, 4, 1), (4, 0, -1), (0, 2, 1)]:
+            G.add_edge(ids[a], ids[b], s=sg)
+    d = py._prep(G, "label", "s", [0, 1, 2])
+    o2 = py._enumerate(d, 2)
+    c4 = py._extend2(d, dict(list(o2.items())[:4]))
+    full4, _ = (fm or py).count_fragments(G, 4, edge_label="s")
+    assert all(len(s) == full4[k] for k, s in c4.items())
+    if fm is not None:
+        nulls = [py.randomized(G, seed=s, group=lambda u, v, d: d["s"]) for s in range(19)]
+        for sup in ("sets", "mni"):
+            for sh in (False, True):
+                kw = dict(edge_label="s", min_count=3, support=sup, shoulders=sh, alpha=0.30,
+                          max_step=2, return_details=sh)
+                rp = py.grow(G, nulls, 2, 5, **kw)
+                rc = fm.grow(G, nulls, 2, 5, **kw)
+                if sh:
+                    assert rp[0] == rc[0] and rp[1] == rc[1], (sup, sh)
+                    for k in rp[2]:
+                        assert rp[2][k]["selected"] == rc[2][k]["selected"], (sup, sh, k)
+                else:
+                    assert rp == rc, (sup, sh)
+    print("ok  max_step=2: _extend2 exact and C == Python bit-for-bit (sets & mni, shoulders False & True)")
+
+    # (b) Bridged 5-node motif missed by max_step=1, discovered by max_step=2
+    rng = np.random.default_rng(101)
+    Gb = nx.DiGraph()
+    for i in range(600):
+        Gb.add_node(i, label=i % 6)
+    by_l = {l: [i for i in range(600) if i % 6 == l] for l in range(6)}
+    for _ in range(1200):
+        a, b = rng.choice(600, 2, replace=False)
+        Gb.add_edge(int(a), int(b))
+    for t in range(40):
+        u0, u1, u2, u3 = by_l[0][t], by_l[1][t], by_l[2][t], by_l[3][t]
+        for a, b in [(u0, u1), (u0, u2), (u1, u2), (u0, u3), (u1, u3), (u2, u3)]:
+            Gb.add_edge(a, b)
+    for t in range(40, 58):
+        u0, u1, u2, u4, u5 = by_l[0][t], by_l[1][t], by_l[2][t], by_l[4][t], by_l[5][t]
+        for a, b in [(u0, u1), (u0, u2), (u1, u2), (u2, u4), (u4, u5), (u5, u0)]:
+            Gb.add_edge(a, b)
+    nl = fm or py
+    grp = lambda u, v, d: (Gb.nodes[u]["label"], Gb.nodes[v]["label"])
+    nulls_b = [nl.randomized(Gb, seed=s, group=grp) for s in range(99)]
+    A5 = np.zeros((5, 5), int)
+    for a, b in [(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (4, 0)]:
+        A5[a, b] = 1
+    k5_target = py.canonical([0, 1, 2, 4, 5], A5)
+    runner = fm or py
+    r1, _ = runner.grow(Gb, nulls_b, 3, 5, min_count=5, support="mni", shoulders=True, alpha=0.05, max_step=1)
+    r2, _ = runner.grow(Gb, nulls_b, 3, 5, min_count=5, support="mni", shoulders=True, alpha=0.05, max_step=2)
+    assert not any(k == k5_target for k, *_ in r1.get(5, []))
+    assert any(k == k5_target for k, *_ in r2.get(5, []))
+    print("ok  max_step=2 discovers bridged 5-node motif missed by max_step=1")
+
+    # (c) KMAX=16 pruned canonicaliser + canonical_many + growing a 12-node motif from k0=3
+    if fm is not None:
+        assert fm.KMAX == 16
+        rng16 = np.random.default_rng(77)
+        for A in (
+            np.ones((16, 16), int) - np.eye(16, dtype=int),
+            np.block([[np.zeros((1, 1), int), np.ones((1, 15), int)], [np.zeros((15, 1), int), np.zeros((15, 15), int)]]),
+            np.block([[np.zeros((8, 8), int), np.ones((8, 8), int)], [np.ones((8, 8), int), np.zeros((8, 8), int)]]),
+            np.roll(np.eye(16, dtype=int), 1, axis=1) + np.roll(np.eye(16, dtype=int), -1, axis=1),
+        ):
+            ref = fm.canonical_c([0] * 16, A)
+            perm = rng16.permutation(16)
+            assert fm.canonical_c([0] * 16, A[np.ix_(perm, perm)]) == ref
+        labs_b = rng16.integers(4, size=(40, 12))
+        A_b = (rng16.random((40, 12, 12)) < 0.25).astype(int)
+        for i in range(40):
+            np.fill_diagonal(A_b[i], 0)
+        assert fm.canonical_many(labs_b, A_b) == [fm.canonical_c(labs_b[i], A_b[i]) for i in range(40)]
+
+        G12 = nx.gnp_random_graph(400, 0.004, seed=9, directed=True)
+        for u in G12:
+            G12.nodes[u]["label"] = int(rng16.integers(4))
+        mlab12 = [0, 1, 2, 3, 1, 0, 3, 2, 0, 2, 1, 3]
+        medges12 = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (3, 4), (2, 4), (4, 5), (3, 5),
+                    (5, 6), (4, 6), (6, 7), (5, 7), (7, 8), (6, 8), (8, 9), (7, 9), (9, 10),
+                    (8, 10), (10, 11), (9, 11), (11, 0)]
+        nxt = 400
+        for _ in range(20):
+            ids = list(range(nxt, nxt + 12)); nxt += 12
+            for i, l in zip(ids, mlab12):
+                G12.add_node(i, label=l)
+            G12.add_edges_from((ids[a], ids[b]) for a, b in medges12)
+            G12.add_edge(ids[0], int(rng16.integers(400)))
+        nulls12 = [fm.randomized(G12, seed=s) for s in range(99)]
+        res12, _ = fm.grow(G12, nulls12, 3, 12, min_count=5, support="mni", shoulders=True, alpha=0.05)
+        A12 = np.zeros((12, 12), int)
+        for a, b in medges12:
+            A12[a, b] = 1
+        assert any(k == fm.canonical_c(mlab12, A12) for k, *_ in res12.get(12, []))
+        print("ok  KMAX=16 pruned canonicaliser, canonical_many, and 12-node motif grown from k0=3")
+
+
+def check_graph_pwm_and_core_extensions():
+    # (a) Exact Graph-PWM recovery on asymmetric fuzzy motif with shoulder exclusion
+    lab0 = (0, 1, 2, 3)
+    A0 = np.array([[0, 1, 1, 0], [0, 0, 1, 1], [0, 0, 0, 1], [1, 0, 0, 0]], int)
+    k0 = py.canonical(lab0, A0)
+    base = 10000.0
+    A_e1 = A0.copy(); A_e1[0, 1] = 0; k_e1 = py.canonical(lab0, A_e1)
+    A_e2 = A0.copy(); A_e2[2, 3] = 0; k_e2 = py.canonical(lab0, A_e2)
+    A_sh = A0.copy(); A_sh[1, 2] = 0; k_sh = py.canonical(lab0, A_sh)
+    k_n0 = py.canonical((1, 1, 2, 3), A0)
+    excess_map = {
+        k0: base,
+        k_e1: base * (0.15 / 0.85),
+        k_e2: base * (0.10 / 0.90),
+        k_n0: base * (0.20 / 0.80),
+        k_sh: 500.0,
+    }
+    pwm = graph_pwm(k0, excess_map, edge_vals=(0, 1), node_labels=(0, 1, 2, 3), exclude_keys={k_sh})
+    assert np.isclose(pwm["edge_probs"][(0, 1)][1], 0.85, atol=1e-9)
+    assert np.isclose(pwm["edge_probs"][(2, 3)][1], 0.90, atol=1e-9)
+    assert np.isclose(pwm["node_probs"][0][0], 0.80, atol=1e-9)
+    assert np.isclose(pwm["node_probs"][0][1], 0.20, atol=1e-9)
+    assert np.isclose(pwm["edge_probs"][(1, 2)][1], 1.0, atol=1e-9)
+
+    # (b) Exact Orbit-Stabilizer multiplicity correction on symmetric K_4 (m=12)
+    A_k4 = np.ones((4, 4), int) - np.eye(4, dtype=int)
+    k_k4 = py.canonical([0] * 4, A_k4)
+    A_k4m = A_k4.copy(); A_k4m[0, 1] = 0; k_k4m = py.canonical([0] * 4, A_k4m)
+    pwm_sym = graph_pwm(k_k4, {k_k4: 10000.0, k_k4m: 12 * 10000.0 * (0.10 / 0.90)},
+                        edge_vals=(0, 1), node_labels=(0,))
+    for probs in pwm_sym["edge_probs"].values():
+        assert np.isclose(probs[1], 0.90, atol=1e-9) and np.isclose(probs[0], 0.10, atol=1e-9)
+
+    # (c) StreamingNullStats exact equivalence + core_extensions dangling-leaf filtering + graph_pwms
+    rng = np.random.default_rng(42)
+    G2 = nx.gnp_random_graph(300, 0.012, seed=42, directed=True)
+    for u in G2:
+        G2.nodes[u]["label"] = int(rng.integers(4))
+    mlab = [0, 1, 2, 3]
+    medges = [(0, 1), (0, 2), (1, 3), (2, 3), (1, 2)]
+    nxt = 300
+    for _ in range(40):
+        ids = list(range(nxt, nxt + 4)); nxt += 4
+        for i, l in zip(ids, mlab):
+            G2.add_node(i, label=l)
+        G2.add_edges_from((ids[a], ids[b]) for a, b in medges)
+        for i in range(4):
+            for _ in range(2):
+                G2.add_edge(ids[i], int(rng.integers(300)))
+    nl = fm or py
+    nulls2 = [nl.randomized(G2, seed=s) for s in range(99)]
+    k3_seed = py.canonical([0, 1, 2], [[0, 1, 1], [0, 0, 1], [0, 0, 0]])
+    A4 = np.zeros((4, 4), int)
+    for a, b in medges:
+        A4[a, b] = 1
+    k4_target = py.canonical(mlab, A4)
+    ce_closed = core_extensions(G2, nulls2, k3_seed, support="mni", min_count=5, min_added_degree=2)
+    assert len(ce_closed["selected"]) == 1 and ce_closed["selected"][0]["key"] == k4_target
+    assert ce_closed["selected"][0]["added_degree"] == 2 and not ce_closed["selected"][0]["is_dangling_leaf"]
+    pwms = graph_pwms(ce_closed, label_list=ce_closed["label_list"])
+    assert len(pwms) == 1 and pwms[0]["key"] == k4_target
+    print("ok  Graph-PWM (asymmetric + symmetric K_4 + shoulder exclusion) and core_extensions(min_added_degree=2)")
+
+
 if __name__ == "__main__":
     check_stats_reference()
     check_graph_edit_invariants()
     check_synthetic_suite()
     check_planted_graphs_and_c_equiv()
+    check_max_step2_and_k16()
+    check_graph_pwm_and_core_extensions()

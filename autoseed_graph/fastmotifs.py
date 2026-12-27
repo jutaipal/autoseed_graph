@@ -3,7 +3,7 @@
 Same inputs and identical outputs (same canonical keys). The C core enumerates node sets
 (ESU) in parallel, computes the canonical form (exact replica of graph_motifs.canonical,
 tested) and counts. The library (_fastlib) is built at install time by setup.py.
-Limits: fragments of at most 10 nodes; edge labels nonzero integers in -128..127;
+Limits: fragments of at most 16 nodes; edge labels nonzero integers in -128..127;
 at most 65,535 distinct node labels.
 """
 import ctypes as C
@@ -24,7 +24,7 @@ if _lib is None:
                       "(pip install .) or use the pure-Python autoseed_graph.graph_motifs")
 
 
-KMAX = 10  # as in fastmotifs.c
+KMAX = 16  # as in fastmotifs.c
 
 
 def _check_k(k):
@@ -54,6 +54,12 @@ _L.extend_count.argtypes = _ex + [C.c_int64, C.c_int, C.c_int]
 _L.extend_count.restype = C.POINTER(_Result)
 _L.extend_collect.argtypes = _ex + [C.c_int]
 _L.extend_collect.restype = C.POINTER(_Result)
+_exm = _g + [C.c_int, _P(np.int32), C.c_int64, _P(np.uint8), C.c_int64,
+             _P(np.int32), C.c_int64, _P(np.uint8), C.c_int64, _P(np.uint8), C.c_int64]
+_L.extend_multi_count.argtypes = _exm + [C.c_int64, C.c_int, C.c_int]
+_L.extend_multi_count.restype = C.POINTER(_Result)
+_L.extend_multi_collect.argtypes = _exm + [C.c_int]
+_L.extend_multi_collect.restype = C.POINTER(_Result)
 _L.canon_many.argtypes = [C.c_int, C.c_int, _P(np.uint16), _P(np.int8), _P(np.uint8)]
 
 
@@ -336,9 +342,28 @@ def _group_rows(g, rows, threads):
 def canonical_c(labels, A):
     """C canonical form of one pattern (for testing against graph_motifs.canonical)."""
     k = len(labels)
+    _check_k(k)
     out = np.zeros(2 * k + k * k, np.uint8)
     _L.canon_many(1, k, np.asarray(labels, np.uint16), np.ascontiguousarray(A, np.int8).ravel(), out)
     return _decode(out.tobytes(), k)
+
+
+def canonical_many(labels_batch, A_batch):
+    """OpenMP-parallel C canonical forms for a batch of n patterns of size k <= KMAX.
+
+    labels_batch: (n, k) integer array; A_batch: (n, k, k) or (n, k*k) integer array.
+    Returns list of n canonical keys (tuple_labels, tuple_flat_adj).
+    """
+    lab = np.ascontiguousarray(labels_batch, np.uint16)
+    n, k = lab.shape
+    _check_k(k)
+    A = np.ascontiguousarray(A_batch, np.int8).reshape(n * k * k)
+    kl = 2 * k + k * k
+    out = np.zeros(n * kl, np.uint8)
+    if n:
+        _L.canon_many(n, k, lab.ravel(), A, out)
+    raw = out.tobytes()
+    return [_decode(raw[i * kl:(i + 1) * kl], k) for i in range(n)]
 
 
 def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1, n_parts=1, support="sets"):
@@ -350,32 +375,62 @@ def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1
     return Counter({_decode(b, k): c for b, c in _count(g, k, None, min_count, threads, n_parts, support).items()}), label_list
 
 
+def _ext_multi(fn, g, kt, rows1, seed1, n_seed1, rows2, seed2, n_seed2, allowed, n_allowed,
+               min_count=None, threads=0, support="sets"):
+    """Call extend_multi_count or extend_multi_collect (disjoint 1-node + 2-node extensions)."""
+    kl = 2 * kt + kt * kt
+    r1 = np.ascontiguousarray(rows1, np.int32) if rows1 is not None and len(rows1) else np.zeros((0, kt - 1), np.int32)
+    r2 = np.ascontiguousarray(rows2, np.int32) if rows2 is not None and len(rows2) else np.zeros((0, max(kt - 2, 1)), np.int32)
+    s1 = seed1 if n_seed1 else np.zeros(max(2 * (kt - 1) + (kt - 1) ** 2, 1), np.uint8)
+    s2 = seed2 if n_seed2 else np.zeros(max(2 * max(kt - 2, 1) + max(kt - 2, 1) ** 2, 1), np.uint8)
+    if not len(r1) and not len(r2):
+        return {} if fn is _L.extend_multi_count else np.zeros((0, kt), np.int32)
+    if allowed is None:
+        allowed, n_allowed = np.zeros(kl, np.uint8), 0
+    if fn is _L.extend_multi_collect:
+        if n_allowed == 0:
+            return np.zeros((0, kt), np.int32)
+        return _rows(fn(*g.args(), kt, r1, len(r1), s1, n_seed1, r2, len(r2), s2, n_seed2, allowed, n_allowed, threads))
+    r = fn(*g.args(), kt, r1, len(r1), s1, n_seed1, r2, len(r2), s2, n_seed2, allowed, n_allowed,
+           min_count, _support_code(support), threads)
+    try:
+        m = r.contents.m
+        keys = np.ctypeslib.as_array(r.contents.keys, (m * kl,)).tobytes() if m else b""
+        cnt = np.ctypeslib.as_array(r.contents.counts, (m,)).copy() if m else np.zeros(0, np.int64)
+    finally:
+        _L.free_result(r)
+    return {keys[i * kl:(i + 1) * kl]: int(cnt[i]) for i in range(m)}
+
+
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0, threads=0,
          n_parts=1, score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
-         undirected=False, neighbourhood="autoseed", return_details=False):
+         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1):
     """Same as graph_motifs.grow (identical results). With shoulders=False (default), data
     fragments below min_count and null fragments absent from the data are never transferred to
     Python. With shoulders=True, all fragments in data and nulls are counted symmetrically so
-    stratified empirical-null max-statistics remain exactly exchangeable. Extensions are counted
-    in C without being stored; only occurrences of the current seeds are kept (memory-bounded)."""
+    stratified empirical-null max-statistics remain exactly exchangeable. With max_step=2,
+    level k combines 1-node extensions from k - 1 and 2-node extensions from k - 2 in C
+    (disjoint passes sharing one MNI/count table). Extensions are counted in C without being
+    stored; only occurrences of the active seeds are kept (memory-bounded)."""
+    if max_step not in (1, 2):
+        raise ValueError("max_step must be 1 or 2")
     _check_k(k0); _check_k(k_max)
     label_list = _label_list(G, label)
     gs = [_Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     n_null = len(null_graphs)
     if shoulders:
-        from .shoulders import screen_motifs
-        counts = [_count(g, k0, None, 1, threads, n_parts, support) for g in gs]
-    else:
-        obs = _count(gs[0], k0, None, min_count, threads, n_parts, support)
-        counts = [obs] + [_count(g, k0, list(obs), 1, threads, 1, support) for g in gs[1:]]
-    prev = None
+        from .shoulders import StreamingNullStats, screen_motifs
+    seed_state = {}  # k -> (seed_rows_per_graph, sk, ns) or None
     res = {}
     details = {}
+    counts = None
     for k in range(k0, k_max + 1):
-        obs = counts[0]
         if shoulders:
+            # Stream observed + null counts one graph at a time directly into StreamingNullStats,
+            # discarding each graph's count dict immediately (O(M) dict memory instead of O(D * M)).
+            acc = StreamingNullStats(n_null)
             dec_cache = {}
-            def _dec_dict(raw):
+            def _dec_row(raw):
                 out = {}
                 for b, c in raw.items():
                     dk = dec_cache.get(b)
@@ -384,18 +439,38 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
                         dec_cache[b] = dk
                     out[dk] = c
                 return out
-            dec_obs = _dec_dict(obs)
-            dec_nulls = [_dec_dict(cn) for cn in counts[1:]]
+            dec_obs = None
+            st1 = seed_state.get(k - 1) if k > k0 else None
+            st2 = seed_state.get(k - 2) if (k > k0 and max_step == 2) else None
+            for r_idx, g in enumerate(gs):
+                if k == k0:
+                    raw = _count(g, k0, None, 1, threads, n_parts, support)
+                elif st2 is None:
+                    p_rows, p_sk, p_ns = st1
+                    raw = _ext(_L.extend_count, g, p_rows[r_idx], k - 1, p_sk, p_ns, None, 0, 1, threads, support)
+                else:
+                    r1s, sk1, ns1 = st1 if st1 is not None else ([None] * len(gs), None, 0)
+                    r2s, sk2, ns2 = st2
+                    raw = _ext_multi(_L.extend_multi_count, g, k, r1s[r_idx], sk1, ns1, r2s[r_idx], sk2, ns2,
+                                     None, 0, 1, threads, support)
+                row_d = _dec_row(raw)
+                acc.add_row(r_idx, row_d)
+                if r_idx == 0:
+                    dec_obs = row_d
+                del raw, row_d
+            stats = acc.finalize()
             scr = screen_motifs(
-                dec_obs, dec_nulls, alpha=alpha, min_count=min_count,
-                undirected=undirected, neighbourhood=neighbourhood,
+                dec_obs, alpha=alpha, min_count=min_count,
+                undirected=undirected, neighbourhood=neighbourhood, stats=stats,
             )
             details[k] = scr
             res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
-            if k == k_max or not scr["selected"]:
-                break
             seeds = [_key_bytes(r["key"]) for r in scr["selected"]]
         else:
+            if k == k0:
+                obs0 = _count(gs[0], k0, None, min_count, threads, n_parts, support)
+                counts = [obs0] + [_count(g, k0, list(obs0), 1, threads, 1, support) for g in gs[1:]]
+            obs = counts[0]
             exp = Counter()
             for cn in counts[1:]:
                 exp.update(cn)
@@ -405,27 +480,55 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
             maxima = local_maxima(sc)
             enc = {v: b for b, v in dec.items()}
             res[k] = [(key, s, obs[enc[key]], exp.get(enc[key], 0) / n_null) for key, s in maxima]
-            if k == k_max or not maxima:
-                break
             seeds = [enc[key] for key, _ in maxima]
-        kl = 2 * k + k * k
-        sk, ns = _sorted_keys(seeds, kl)
-        if prev is None:  # level k0: occurrences of the seeds by enumeration
-            seed_rows = [_rows(_L.esu_collect(*g.args(), k, sk, ns, threads)) for g in gs]
-        else:             # occurrences of the seeds among the extensions of the previous seeds
-            p_rows, p_k, p_sk, p_ns = prev
-            seed_rows = [_ext(_L.extend_collect, g, r, p_k, p_sk, p_ns, sk, ns, threads=threads)
-                         for g, r in zip(gs, p_rows)]
-        # (k+1)-node extensions, counted without storing them
-        if shoulders:
-            counts = [_ext(_L.extend_count, g, r, k, sk, ns, None, 0, 1, threads, support)
-                      for g, r in zip(gs, seed_rows)]
+        if k == k_max:
+            break
+        if seeds:
+            kl = 2 * k + k * k
+            sk, ns = _sorted_keys(seeds, kl)
+            if k == k0:
+                seed_rows = [_rows(_L.esu_collect(*g.args(), k, sk, ns, threads)) for g in gs]
+            else:
+                st1 = seed_state.get(k - 1)
+                st2 = seed_state.get(k - 2) if max_step == 2 else None
+                if st2 is None:
+                    p_rows, p_sk, p_ns = st1
+                    seed_rows = [_ext(_L.extend_collect, g, r, k - 1, p_sk, p_ns, sk, ns, threads=threads)
+                                 for g, r in zip(gs, p_rows)]
+                else:
+                    r1s, sk1, ns1 = st1 if st1 is not None else ([None] * len(gs), None, 0)
+                    r2s, sk2, ns2 = st2
+                    seed_rows = [_ext_multi(_L.extend_multi_collect, g, k, r1, sk1, ns1, r2, sk2, ns2,
+                                            sk, ns, threads=threads)
+                                 for g, r1, r2 in zip(gs, r1s, r2s)]
+            seed_state[k] = (seed_rows, sk, ns)
         else:
-            c0 = _ext(_L.extend_count, gs[0], seed_rows[0], k, sk, ns, None, 0, min_count, threads, support)
-            al = list(c0)
-            counts = [c0] + [(_ext(_L.extend_count, g, r, k, sk, ns, *_sorted_keys(al, 2 * (k + 1) + (k + 1) ** 2), 1, threads, support)
-                              if al else {}) for g, r in zip(gs[1:], seed_rows[1:])]
-        prev = (seed_rows, k, sk, ns)
+            seed_state[k] = None
+        seed_state.pop(k - max_step, None)
+        # Prepare (k+1)-node extension counts (for shoulders=True, streamed at start of next iteration)
+        st1 = seed_state.get(k)
+        st2 = seed_state.get(k - 1) if max_step == 2 else None
+        if st1 is None and st2 is None:
+            break
+        if not shoulders:
+            kt = k + 1
+            klt = 2 * kt + kt * kt
+            if st2 is None:
+                p_rows, p_sk, p_ns = st1
+                c0 = _ext(_L.extend_count, gs[0], p_rows[0], k, p_sk, p_ns, None, 0, min_count, threads, support)
+                al = list(c0)
+                counts = [c0] + [(_ext(_L.extend_count, g, r, k, p_sk, p_ns, *_sorted_keys(al, klt), 1, threads, support)
+                                  if al else {}) for g, r in zip(gs[1:], p_rows[1:])]
+            else:
+                r1s, sk1, ns1 = st1 if st1 is not None else ([None] * len(gs), None, 0)
+                r2s, sk2, ns2 = st2
+                c0 = _ext_multi(_L.extend_multi_count, gs[0], kt, r1s[0], sk1, ns1, r2s[0], sk2, ns2,
+                                None, 0, min_count, threads, support)
+                al = list(c0)
+                al_k, al_n = _sorted_keys(al, klt) if al else (None, 0)
+                counts = [c0] + [(_ext_multi(_L.extend_multi_count, g, kt, r1, sk1, ns1, r2, sk2, ns2,
+                                             al_k, al_n, 1, threads, support)
+                                  if al else {}) for g, r1, r2 in zip(gs[1:], r1s[1:], r2s[1:])]
     if return_details:
         return res, label_list, details
     return res, label_list

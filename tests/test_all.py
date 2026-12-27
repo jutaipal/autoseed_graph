@@ -28,7 +28,7 @@ def test_input_validation():
     G = nx.DiGraph([(0, 1), (1, 2)])
     nx.set_node_attributes(G, "a", "label")
     with pytest.raises(ValueError):
-        fm.count_fragments(G, 11)
+        fm.count_fragments(G, 17)
     G.edges[0, 1]["sign"] = 300
     G.edges[1, 2]["sign"] = 1
     with pytest.raises(ValueError):
@@ -41,9 +41,10 @@ def test_input_validation():
 def test_public_api():
     for name in ("count_fragments", "local_maxima", "grow", "randomized", "randomized_reciprocal",
                  "permuted_labels", "fragment_arrays", "canonical", "screen_motifs",
-                 "empirical_null_stats", "edit_neighbours", "parallel_squares"):
+                 "empirical_null_stats", "StreamingNullStats", "edit_neighbours",
+                 "parallel_squares", "graph_pwm", "graph_pwms", "core_extensions"):
         assert callable(getattr(autoseed_graph, name))
-    assert autoseed_graph.__version__ == "0.1.4"
+    assert autoseed_graph.__version__ == "0.1.5"
 
 
 def _planted_csv(tmp_path, undirected):

@@ -31,6 +31,8 @@ p.add_argument("--edges", required=True); p.add_argument("--source", default="so
 p.add_argument("--edge-label", default=None, help="edge-label column (default: none, all edges equal)")
 p.add_argument("--undirected", action="store_true", help="edges are undirected")
 p.add_argument("--k0", type=int, default=3); p.add_argument("--k-max", type=int, default=4)
+p.add_argument("--max-step", type=int, choices=[1, 2], default=1,
+               help="maximum node-extension step in grow (2 also tests 2-node extensions to bridge unenriched intermediates)")
 p.add_argument("--n-null", type=int, default=20); p.add_argument("--null", choices=["plain", "reciprocal"], default="plain")
 p.add_argument("--score", choices=["ratio", "excess"], default="ratio")
 p.add_argument("--support", choices=["mni", "sets"], default="mni")
@@ -131,7 +133,8 @@ for rnd in range(1, a.rounds + 1):
     else:
         nulls = [nl.randomized(G, seed=a.seed + s, group=grp, frozen=frozen) for s in range(a.n_null)]
     t1 = time.time()
-    kw = dict(edge_label="e", min_count=a.min_count, score=a.score, z_min=a.z_min, support=a.support)
+    kw = dict(edge_label="e", min_count=a.min_count, score=a.score, z_min=a.z_min,
+              support=a.support, max_step=a.max_step)
     if fm is ag.fastmotifs:
         kw["threads"] = a.threads
     if a.shoulders:

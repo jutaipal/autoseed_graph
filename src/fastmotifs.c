@@ -18,7 +18,7 @@ static int omp_get_max_threads(void) { return 1; }
 static int omp_get_thread_num(void) { return 0; }
 #endif
 
-#define KMAX 10
+#define KMAX 16
 
 typedef struct {
     int n;
@@ -154,8 +154,9 @@ static int n_distinct(const int *c, int k) {
 
 typedef struct {
     int k; const int8_t *A; int order[KMAX]; int used[KMAX]; int cellof[KMAX]; int poscell[KMAX];
+    int twin_id[KMAX];
     int8_t best[KMAX * KMAX]; int has_best;
-    uint16_t posmask[KMAX];  /* per node: canonical positions it takes in optimal orders (orbits) */
+    uint32_t posmask[KMAX];  /* per node: canonical positions it takes in optimal orders (orbits) */
 } perm_t;
 
 static void perm_rec(perm_t *s, int pos) {
@@ -165,16 +166,93 @@ static void perm_rec(perm_t *s, int pos) {
         for (int i = 0; i < k; i++) for (int j = 0; j < k; j++) cur[i * k + j] = s->A[s->order[i] * k + s->order[j]];
         int c = s->has_best ? 0 : -1;
         if (s->has_best) for (int t = 0; t < k * k; t++) if (cur[t] != s->best[t]) { c = cur[t] < s->best[t] ? -1 : 1; break; }
-        if (c < 0) { memcpy(s->best, cur, k * k); s->has_best = 1; for (int i = 0; i < k; i++) s->posmask[s->order[i]] = (uint16_t)(1u << i); }
-        else if (c == 0) for (int i = 0; i < k; i++) s->posmask[s->order[i]] |= (uint16_t)(1u << i);
+        if (c < 0) { memcpy(s->best, cur, k * k); s->has_best = 1; for (int i = 0; i < k; i++) s->posmask[s->order[i]] = (uint32_t)(1u << i); }
+        else if (c == 0) for (int i = 0; i < k; i++) s->posmask[s->order[i]] |= (uint32_t)(1u << i);
         return;
     }
-    for (int v = 0; v < k; v++)
-        if (!s->used[v] && s->cellof[v] == s->poscell[pos]) {
-            s->used[v] = 1; s->order[pos] = v;
-            perm_rec(s, pos + 1);
-            s->used[v] = 0;
+    /* Exact dynamic sub-cell minimum pruning + exact structural-twin quotient:
+       within cell poscell[pos], any optimal order must choose an unused v minimising
+       (A[order[0], v], ..., A[order[pos-1], v]), and only one unused node per structural-twin
+       equivalence class needs to be branched (orbits are restored across twin classes at the end). */
+    int cell = s->poscell[pos];
+    int cands[KMAX], nc = 0;
+    uint32_t seen_twin = 0u;
+    for (int v = 0; v < k; v++) {
+        if (s->used[v] || s->cellof[v] != cell) continue;
+        if (nc == 0) {
+            cands[0] = v; nc = 1; seen_twin = (1u << s->twin_id[v]);
+        } else {
+            int ref = cands[0], cmp = 0;
+            for (int r = 0; r < pos; r++) {
+                int8_t a = s->A[s->order[r] * k + v];
+                int8_t b = s->A[s->order[r] * k + ref];
+                if (a != b) { cmp = a < b ? -1 : 1; break; }
+            }
+            if (cmp < 0) {
+                cands[0] = v; nc = 1; seen_twin = (1u << s->twin_id[v]);
+            } else if (cmp == 0) {
+                uint32_t tb = (1u << s->twin_id[v]);
+                if (!(seen_twin & tb)) { cands[nc++] = v; seen_twin |= tb; }
+            }
         }
+    }
+    for (int ci = 0; ci < nc; ci++) {
+        int v = cands[ci];
+        s->used[v] = 1; s->order[pos] = v;
+        int prune = 0;
+        if (s->has_best) {
+            /* Exact row-by-row sub-cell-refined lower-bound pruning across rows r = 0..pos:
+               if rows 0..r-1 can at best tie s->best, then unused nodes are already partitioned
+               into sub-cells by (cellof[u], A[order[0], u], ..., A[order[r-1], u]), and within
+               each sub-cell, sorting A[order[r], u] ascending gives the exact sharp lower bound. */
+            int rem[KMAX], sub[KMAX], nr = 0;
+            int j0 = pos + 1;
+            while (j0 < k) {
+                int cl = s->poscell[j0];
+                int jend = j0 + 1;
+                while (jend < k && s->poscell[jend] == cl) jend++;
+                for (int u = 0; u < k; u++) if (!s->used[u] && s->cellof[u] == cl) { rem[nr] = u; sub[nr] = j0; nr++; }
+                j0 = jend;
+            }
+            for (int r = 0; r <= pos; r++) {
+                int ur = s->order[r];
+                int rcmp = 0;
+                for (int j = 0; j <= pos; j++) {
+                    int8_t e = s->A[ur * k + s->order[j]];
+                    int8_t b = s->best[r * k + j];
+                    if (e != b) { rcmp = e < b ? -1 : 1; break; }
+                }
+                if (rcmp < 0) break;             /* row r strictly beats best -> keep */
+                if (rcmp > 0) { prune = 1; break; }
+                /* Prefix of row r ties best: refine each sub-cell by A[ur, u] ascending */
+                int a = 0, new_sub[KMAX], sid = 0;
+                while (a < nr) {
+                    int s0 = sub[a], aend = a + 1;
+                    while (aend < nr && sub[aend] == s0) aend++;
+                    for (int p = a + 1; p < aend; p++) {
+                        int u = rem[p]; int8_t xu = s->A[ur * k + u]; int q = p - 1;
+                        while (q >= a && s->A[ur * k + rem[q]] > xu) { rem[q + 1] = rem[q]; q--; }
+                        rem[q + 1] = u;
+                    }
+                    for (int p = a; p < aend; p++) {
+                        int8_t e = s->A[ur * k + rem[p]];
+                        int8_t b = s->best[r * k + pos + 1 + p];
+                        if (e != b) { rcmp = e < b ? -1 : 1; break; }
+                        if (p > a && e != s->A[ur * k + rem[p - 1]]) sid++;
+                        new_sub[p] = sid;
+                    }
+                    if (rcmp != 0) break;
+                    sid++;
+                    a = aend;
+                }
+                if (rcmp < 0) break;
+                if (rcmp > 0) { prune = 1; break; }
+                memcpy(sub, new_sub, nr * sizeof(int));
+            }
+        }
+        if (!prune) perm_rec(s, pos + 1);
+        s->used[v] = 0;
+    }
 }
 
 /* labels/A in any node order -> canonical key bytes (k uint16 labels LE, k*k int8). orb (optional):
@@ -209,17 +287,38 @@ static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out, 
     for (int c = 0; c < k; c++) { int present = 0; for (int i = 0; i < k; i++) if (col[i] == c) present = 1; if (present) sorted_cols[ncol++] = c; }
     for (int ci = 0; ci < ncol; ci++) for (int i = 0; i < k; i++) if (col[i] == sorted_cols[ci]) s.poscell[pos++] = sorted_cols[ci];
     for (int i = 0; i < k; i++) s.cellof[i] = col[i];
+    /* Structural-twin equivalence classes (swapping u, v is an exact automorphism) */
+    for (int i = 0; i < k; i++) {
+        s.twin_id[i] = i;
+        for (int j = 0; j < i; j++) {
+            if (col[i] != col[j] || A[i * k + j] != A[j * k + i]) continue;
+            int eq = 1;
+            for (int w = 0; w < k; w++) {
+                if (w == i || w == j) continue;
+                if (A[i * k + w] != A[j * k + w] || A[w * k + i] != A[w * k + j]) { eq = 0; break; }
+            }
+            if (eq) { s.twin_id[i] = s.twin_id[j]; break; }
+        }
+    }
     perm_rec(&s, 0);
     /* labels in canonical order: equal within a cell, so take cell order */
     int p = 0;
     for (int ci = 0; ci < ncol; ci++) for (int i = 0; i < k; i++) if (col[i] == sorted_cols[ci]) { uint16_t l = labels[i]; out[2 * p] = l & 0xff; out[2 * p + 1] = l >> 8; p++; }
     memcpy(out + 2 * k, s.best, k * k);
-    if (orb) for (int i = 0; i < k; i++) { int b = 0; while (!(s.posmask[i] >> b & 1u)) b++; orb[i] = b; }
+    if (orb) {
+        uint32_t tmask[KMAX] = {0};
+        for (int i = 0; i < k; i++) tmask[s.twin_id[i]] |= s.posmask[i];
+        for (int i = 0; i < k; i++) {
+            uint32_t m = tmask[s.twin_id[i]];
+            int b = 0; while (!(m >> b & 1u)) b++;
+            orb[i] = b;
+        }
+    }
 }
 
 /* exported for testing: canonical keys of n patterns (labels n x k, A n x k*k) */
 void canon_many(int n, int k, const uint16_t *labels, const int8_t *A, uint8_t *out) {
-    #pragma omp parallel for schedule(dynamic, 64)
+    #pragma omp parallel for if(n >= 32) schedule(dynamic, 64)
     for (int i = 0; i < n; i++) canon(k, labels + (int64_t)i * k, A + (int64_t)i * k * k, out + (int64_t)i * (2 * k + k * k), NULL);
 }
 
@@ -689,6 +788,237 @@ result_t *extend_collect(int n, const int64_t *nptr, const int32_t *nidx, const 
                          int nthreads) {
     graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
     return extend_run(&g, rows, nrows, k, seed_keys, n_seed, allowed, n_allowed, 1, 1, 0, nthreads);
+}
+
+static int is_weak_conn(const graph_t *g, const int32_t *S, int k) {
+    if (k <= 1) return 1;
+    uint32_t seen = 1u;
+    int stack[KMAX], sp = 0, cnt = 1;
+    stack[sp++] = 0;
+    while (sp) {
+        int i = stack[--sp];
+        for (int j = 0; j < k; j++) {
+            if (!(seen & (1u << j)) && (edge_label(g, S[i], S[j]) || edge_label(g, S[j], S[i]))) {
+                seen |= (1u << j); stack[sp++] = j; cnt++;
+            }
+        }
+    }
+    return cnt == k;
+}
+
+/* Combined exact 1-node (from size kt-1) + 2-node (from size kt-2) connected extension.
+   Pass 1 emits every kt-node set containing a seed in seed1 (once, from its smallest seed1).
+   Pass 2 emits every kt-node set containing a seed in seed2 and NO seed in seed1 (once, from
+   its smallest seed2). Pass 1 and Pass 2 are disjoint and feed one shared table so both "sets"
+   and "mni" support are exact without storing intermediate node sets. */
+static result_t *extend_multi_run(const graph_t *g, int kt,
+                                  const int32_t *rows1, int64_t nrows1, const uint8_t *seed1, int64_t n_seed1,
+                                  const int32_t *rows2, int64_t nrows2, const uint8_t *seed2, int64_t n_seed2,
+                                  const uint8_t *allowed, int64_t n_allowed, int64_t min_count, int mode,
+                                  int support, int nthreads) {
+    int k1 = kt - 1, k2 = kt - 2;
+    int kl = 2 * kt + kt * kt, kl1 = 2 * k1 + k1 * k1, kl2 = k2 > 0 ? (2 * k2 + k2 * k2) : 0;
+    int klt = kl + (support ? 5 : 0);
+    int nt = nthreads > 0 ? nthreads : omp_get_max_threads();
+    table_t *tabs = calloc(nt, sizeof(table_t));
+    int32_t **buf = calloc(nt, sizeof(int32_t *));
+    int64_t *nb = calloc(nt, sizeof(int64_t)), *cb = calloc(nt, sizeof(int64_t));
+    #pragma omp parallel num_threads(nt)
+    {
+        int t = omp_get_thread_num();
+        int64_t *stamp = calloc((size_t)g->n, sizeof(int64_t));
+        uint8_t key[2 * KMAX + KMAX * KMAX], skey[2 * KMAX + KMAX * KMAX];
+        int orb[KMAX];
+        if (mode == 0) table_init(&tabs[t], klt, 1024);
+
+        /* Pass 1: 1-node extensions from size kt-1 */
+        if (nrows1 > 0 && n_seed1 > 0) {
+            #pragma omp for schedule(dynamic, 64)
+            for (int64_t r = 0; r < nrows1; r++) {
+                int64_t mk = r + 1;
+                int32_t U[KMAX];
+                memcpy(U, rows1 + r * k1, k1 * sizeof(int32_t)); sort_small(U, k1);
+                for (int a = 0; a < k1; a++) stamp[U[a]] = mk;
+                for (int a = 0; a < k1; a++)
+                    for (int64_t p = g->nptr[U[a]]; p < g->nptr[U[a] + 1]; p++) {
+                        int32_t w = g->nidx[p];
+                        if (stamp[w] == mk) continue;
+                        stamp[w] = mk;
+                        int32_t U2[KMAX];
+                        memcpy(U2, U, k1 * sizeof(int32_t)); U2[k1] = w; sort_small(U2, kt);
+                        int skip = 0;
+                        for (int j = 0; j < kt && !skip; j++) {
+                            int32_t S[KMAX]; int m = 0;
+                            for (int i = 0; i < kt; i++) if (i != j) S[m++] = U2[i];
+                            if (cmp_rows(S, U, k1) >= 0) continue;
+                            if (!is_weak_conn(g, S, k1)) continue;
+                            raw_key(g, S, k1, skey);
+                            if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
+                        }
+                        if (skip) continue;
+                        raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
+                        if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
+                        if (mode == 0) {
+                            if (support) add_triples(&tabs[t], key, kl, U2, orb, kt);
+                            else table_add(&tabs[t], key, 1);
+                        } else {
+                            if (nb[t] == cb[t]) { cb[t] = cb[t] * 2 + 4096; buf[t] = realloc(buf[t], (size_t)cb[t] * kt * sizeof(int32_t)); }
+                            memcpy(buf[t] + nb[t] * kt, U2, kt * sizeof(int32_t)); nb[t]++;
+                        }
+                    }
+            }
+        }
+
+        /* Pass 2: 2-node extensions from size kt-2, excluding any kt-set containing a seed1 */
+        if (nrows2 > 0 && n_seed2 > 0 && k2 >= 1) {
+            int64_t base_mk = nrows1 + 2;
+            int32_t *n1_buf = NULL;
+            int64_t n1_cap = 0;
+            #pragma omp for schedule(dynamic, 32)
+            for (int64_t r = 0; r < nrows2; r++) {
+                int64_t mk_u = base_mk + 2 * r;
+                int64_t mk_n1 = mk_u + 1;
+                int32_t U[KMAX];
+                memcpy(U, rows2 + r * k2, k2 * sizeof(int32_t)); sort_small(U, k2);
+                for (int a = 0; a < k2; a++) stamp[U[a]] = mk_u;
+                int64_t n1_len = 0;
+                for (int a = 0; a < k2; a++)
+                    for (int64_t p = g->nptr[U[a]]; p < g->nptr[U[a] + 1]; p++) {
+                        int32_t w = g->nidx[p];
+                        if (stamp[w] >= mk_u) continue;
+                        stamp[w] = mk_n1;
+                        if (n1_len == n1_cap) { n1_cap = n1_cap * 2 + 256; n1_buf = realloc(n1_buf, (size_t)n1_cap * sizeof(int32_t)); }
+                        n1_buf[n1_len++] = w;
+                    }
+                /* Emit helper macro/loop for candidate pair (w1, w2) */
+                for (int64_t i = 0; i < n1_len; i++) {
+                    int32_t w1 = n1_buf[i];
+                    /* Case 2a: second direct neighbour w2 = n1_buf[j], j > i */
+                    for (int64_t j = i + 1; j < n1_len; j++) {
+                        int32_t U2[KMAX];
+                        memcpy(U2, U, k2 * sizeof(int32_t)); U2[k2] = w1; U2[k2 + 1] = n1_buf[j]; sort_small(U2, kt);
+                        int skip = 0;
+                        if (n_seed1 > 0) {
+                            for (int q = 0; q < kt && !skip; q++) {
+                                int32_t S[KMAX]; int m = 0;
+                                for (int idx = 0; idx < kt; idx++) if (idx != q) S[m++] = U2[idx];
+                                if (!is_weak_conn(g, S, k1)) continue;
+                                raw_key(g, S, k1, skey);
+                                if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
+                            }
+                        }
+                        for (int q1 = 0; q1 < kt && !skip; q1++)
+                            for (int q2 = q1 + 1; q2 < kt && !skip; q2++) {
+                                int32_t T[KMAX]; int m = 0;
+                                for (int idx = 0; idx < kt; idx++) if (idx != q1 && idx != q2) T[m++] = U2[idx];
+                                if (cmp_rows(T, U, k2) >= 0) continue;
+                                if (!is_weak_conn(g, T, k2)) continue;
+                                raw_key(g, T, k2, skey);
+                                if (key_in(seed2, n_seed2, kl2, skey)) skip = 1;
+                            }
+                        if (skip) continue;
+                        raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
+                        if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
+                        if (mode == 0) {
+                            if (support) add_triples(&tabs[t], key, kl, U2, orb, kt);
+                            else table_add(&tabs[t], key, 1);
+                        } else {
+                            if (nb[t] == cb[t]) { cb[t] = cb[t] * 2 + 4096; buf[t] = realloc(buf[t], (size_t)cb[t] * kt * sizeof(int32_t)); }
+                            memcpy(buf[t] + nb[t] * kt, U2, kt * sizeof(int32_t)); nb[t]++;
+                        }
+                    }
+                    /* Case 2b: 2-hop chain w2 in N(w1) \ (U union N1) */
+                    for (int64_t p = g->nptr[w1]; p < g->nptr[w1 + 1]; p++) {
+                        int32_t w2 = g->nidx[p];
+                        if (stamp[w2] >= mk_u) continue;
+                        int32_t U2[KMAX];
+                        memcpy(U2, U, k2 * sizeof(int32_t)); U2[k2] = w1; U2[k2 + 1] = w2; sort_small(U2, kt);
+                        int skip = 0;
+                        if (n_seed1 > 0) {
+                            for (int q = 0; q < kt && !skip; q++) {
+                                int32_t S[KMAX]; int m = 0;
+                                for (int idx = 0; idx < kt; idx++) if (idx != q) S[m++] = U2[idx];
+                                if (!is_weak_conn(g, S, k1)) continue;
+                                raw_key(g, S, k1, skey);
+                                if (key_in(seed1, n_seed1, kl1, skey)) skip = 1;
+                            }
+                        }
+                        for (int q1 = 0; q1 < kt && !skip; q1++)
+                            for (int q2 = q1 + 1; q2 < kt && !skip; q2++) {
+                                int32_t T[KMAX]; int m = 0;
+                                for (int idx = 0; idx < kt; idx++) if (idx != q1 && idx != q2) T[m++] = U2[idx];
+                                if (cmp_rows(T, U, k2) >= 0) continue;
+                                if (!is_weak_conn(g, T, k2)) continue;
+                                raw_key(g, T, k2, skey);
+                                if (key_in(seed2, n_seed2, kl2, skey)) skip = 1;
+                            }
+                        if (skip) continue;
+                        raw_key_orb(g, U2, kt, key, (mode == 0 && support) ? orb : NULL);
+                        if (n_allowed > 0 && !key_in(allowed, n_allowed, kl, key)) continue;
+                        if (mode == 0) {
+                            if (support) add_triples(&tabs[t], key, kl, U2, orb, kt);
+                            else table_add(&tabs[t], key, 1);
+                        } else {
+                            if (nb[t] == cb[t]) { cb[t] = cb[t] * 2 + 4096; buf[t] = realloc(buf[t], (size_t)cb[t] * kt * sizeof(int32_t)); }
+                            memcpy(buf[t] + nb[t] * kt, U2, kt * sizeof(int32_t)); nb[t]++;
+                        }
+                    }
+                }
+            }
+            free(n1_buf);
+        }
+        free(stamp);
+    }
+    result_t *res = calloc(1, sizeof(result_t));
+    res->k = kt; res->kl = kl;
+    if (mode == 0) {
+        table_t tab; table_init(&tab, klt, 1024);
+        for (int t = 0; t < nt; t++) {
+            for (int64_t i = 0; i < tabs[t].cap; i++) if (tabs[t].used[i]) table_add(&tab, tabs[t].keys + i * klt, tabs[t].cnt[i]);
+            table_free(&tabs[t]);
+        }
+        if (support) { table_t red; mni_reduce(&tab, kl, &red); table_free(&tab); tab = red; }
+        int64_t m = 0;
+        for (int64_t i = 0; i < tab.cap; i++) if (tab.used[i] && tab.cnt[i] >= min_count) m++;
+        res->m = m;
+        res->keys = malloc((size_t)(m > 0 ? m : 1) * kl); res->counts = malloc((size_t)(m > 0 ? m : 1) * sizeof(int64_t));
+        int64_t j = 0;
+        for (int64_t i = 0; i < tab.cap; i++)
+            if (tab.used[i] && tab.cnt[i] >= min_count) { memcpy(res->keys + j * kl, tab.keys + i * kl, kl); res->counts[j] = tab.cnt[i]; j++; }
+        table_free(&tab);
+    } else {
+        int64_t tot = 0;
+        for (int t = 0; t < nt; t++) tot += nb[t];
+        res->m = tot;
+        res->rows = malloc((size_t)(tot > 0 ? tot : 1) * kt * sizeof(int32_t));
+        int64_t off = 0;
+        for (int t = 0; t < nt; t++) {
+            if (nb[t]) memcpy(res->rows + off * kt, buf[t], (size_t)nb[t] * kt * sizeof(int32_t));
+            off += nb[t]; free(buf[t]);
+        }
+    }
+    free(tabs); free(buf); free(nb); free(cb);
+    return res;
+}
+
+result_t *extend_multi_count(int n, const int64_t *nptr, const int32_t *nidx, const int64_t *optr, const int32_t *oidx,
+                             const int8_t *olab, const uint16_t *lab, int kt,
+                             const int32_t *rows1, int64_t nrows1, const uint8_t *seed1, int64_t n_seed1,
+                             const int32_t *rows2, int64_t nrows2, const uint8_t *seed2, int64_t n_seed2,
+                             const uint8_t *allowed, int64_t n_allowed, int64_t min_count, int support, int nthreads) {
+    graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
+    return extend_multi_run(&g, kt, rows1, nrows1, seed1, n_seed1, rows2, nrows2, seed2, n_seed2,
+                            allowed, n_allowed, min_count, 0, support, nthreads);
+}
+
+result_t *extend_multi_collect(int n, const int64_t *nptr, const int32_t *nidx, const int64_t *optr, const int32_t *oidx,
+                               const int8_t *olab, const uint16_t *lab, int kt,
+                               const int32_t *rows1, int64_t nrows1, const uint8_t *seed1, int64_t n_seed1,
+                               const int32_t *rows2, int64_t nrows2, const uint8_t *seed2, int64_t n_seed2,
+                               const uint8_t *allowed, int64_t n_allowed, int nthreads) {
+    graph_t g; set_graph(&g, n, nptr, nidx, optr, oidx, olab, lab);
+    return extend_multi_run(&g, kt, rows1, nrows1, seed1, n_seed1, rows2, nrows2, seed2, n_seed2,
+                            allowed, n_allowed, 1, 1, 0, nthreads);
 }
 
 /* ---------------------------------------------------------------- null graphs
