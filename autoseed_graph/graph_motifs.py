@@ -167,38 +167,117 @@ def count_fragments(G, k, label="label", edge_label=None, support="sets"):
     return counts, label_list
 
 
-def randomized_reciprocal(G, swaps_per_edge=10, seed=None):
+def randomized_reciprocal(G, swaps_per_edge=10, seed=None, group=None, frozen=None):
     """Null graph keeping, per node, the number of mutual partners and the single
     in/out degrees (so the total number of mutual pairs is fixed).
 
     Single edges: directed swaps a->b, c->d => a->d, c->b. Mutual pairs: undirected
     swaps {a,b}, {c,d} => {a,d}, {c,b}. Swaps creating self-loops, duplicates or new
     mutual pairs are rejected. Edge attributes are dropped (use edge_label=None).
+    group: optional function (u, v, edge_data) -> hashable; swaps only between single
+    edges of the same group, and between mutual pairs of the same (oriented) group pair
+    (symmetric mutual groups allow random endpoint flips; asymmetric groups keep their
+    endpoint orientation so per-type-pair mutual degrees are preserved).
+    frozen: optional set of edges (u, v) that are never swapped (for mutual pairs,
+    freezing either direction freezes the pair).
     """
     rng = np.random.default_rng(seed)
     E = {(a, b) for a, b in G.edges if a != b}
-    mutual = [(a, b) for a, b in E if (b, a) in E and a < b] if E else []
+    pos = {u: i for i, u in enumerate(G.nodes)}
+    mutual = [(a, b) for a, b in E if (b, a) in E and pos[a] < pos[b]] if E else []
     single = [(a, b) for a, b in E if (b, a) not in E]
     eset = set(E)
-    for _ in range(swaps_per_edge * len(single)):
-        i, j = rng.integers(len(single), size=2)
-        (a, b), (c, d) = single[i], single[j]
-        if a == d or c == b or (a, d) in eset or (d, a) in eset or (c, b) in eset or (b, c) in eset:
-            continue
-        eset -= {(a, b), (c, d)}
-        eset |= {(a, d), (c, b)}
-        single[i], single[j] = (a, d), (c, b)
-    for _ in range(swaps_per_edge * len(mutual)):
-        i, j = rng.integers(len(mutual), size=2)
-        (a, b), (c, d) = mutual[i], mutual[j]
-        if rng.random() < 0.5:
-            c, d = d, c
-        new = [(a, d), (d, a), (c, b), (b, c)]
-        if a == d or c == b or any(e in eset for e in new):
-            continue
-        eset -= {(a, b), (b, a), (c, d), (d, c)}
-        eset |= set(new)
-        mutual[i], mutual[j] = (a, d), (c, b)
+    if group is None and frozen is None:
+        for _ in range(swaps_per_edge * len(single)):
+            i, j = rng.integers(len(single), size=2)
+            (a, b), (c, d) = single[i], single[j]
+            if a == d or c == b or (a, d) in eset or (d, a) in eset or (c, b) in eset or (b, c) in eset:
+                continue
+            eset -= {(a, b), (c, d)}
+            eset |= {(a, d), (c, b)}
+            single[i], single[j] = (a, d), (c, b)
+        for _ in range(swaps_per_edge * len(mutual)):
+            i, j = rng.integers(len(mutual), size=2)
+            (a, b), (c, d) = mutual[i], mutual[j]
+            if rng.random() < 0.5:
+                c, d = d, c
+            new = [(a, d), (d, a), (c, b), (b, c)]
+            if a == d or c == b or any(e in eset for e in new):
+                continue
+            eset -= {(a, b), (b, a), (c, d), (d, c)}
+            eset |= set(new)
+            mutual[i], mutual[j] = (a, d), (c, b)
+    else:
+        fz = set(frozen) if frozen else set()
+        fz_und = {frozenset(e) for e in fz}
+        # Single edge groups
+        s_gid = [group(a, b, G.edges[a, b]) if group else 0 for a, b in single]
+        if fz:
+            s_gid = [("__frozen__", i) if e in fz else g for i, (e, g) in enumerate(zip(single, s_gid))]
+        s_mem = defaultdict(list)
+        for i, g in enumerate(s_gid):
+            s_mem[g].append(i)
+        for _ in range(swaps_per_edge * len(single)):
+            i = int(rng.integers(len(single)))
+            grp = s_mem[s_gid[i]]
+            if len(grp) < 2:
+                continue
+            j = grp[int(rng.integers(len(grp)))]
+            (a, b), (c, d) = single[i], single[j]
+            if a == d or c == b or (a, d) in eset or (d, a) in eset or (c, b) in eset or (b, c) in eset:
+                continue
+            eset -= {(a, b), (c, d)}
+            eset |= {(a, d), (c, b)}
+            single[i], single[j] = (a, d), (c, b)
+        # Mutual pair groups (canonically oriented by group rank)
+        rank_map = {}
+        def _grank(g):
+            r = rank_map.get(g)
+            if r is None:
+                r = len(rank_map)
+                rank_map[g] = r
+            return r
+        m_gid = []
+        m_sym = []
+        m_orient = []
+        for i, (a, b) in enumerate(mutual):
+            if group:
+                r1 = _grank(group(a, b, G.edges[a, b]))
+                r2 = _grank(group(b, a, G.edges[b, a]))
+                if r1 > r2:
+                    a, b = b, a
+                    r1, r2 = r2, r1
+                g = (r1, r2)
+                sym = (r1 == r2)
+            else:
+                g = 0
+                sym = True
+            if frozenset((a, b)) in fz_und:
+                g = ("__frozen__", i)
+            m_orient.append((a, b))
+            m_gid.append(g)
+            m_sym.append(sym)
+        mutual = m_orient
+        m_mem = defaultdict(list)
+        for i, g in enumerate(m_gid):
+            m_mem[g].append(i)
+        for _ in range(swaps_per_edge * len(mutual)):
+            i = int(rng.integers(len(mutual)))
+            grp = m_mem[m_gid[i]]
+            if len(grp) < 2:
+                continue
+            j = grp[int(rng.integers(len(grp)))]
+            (a, b), (c, d) = mutual[i], mutual[j]
+            if m_sym[i] and rng.random() < 0.5:
+                c, d = d, c
+            if a == c or b == d or a == d or c == b:
+                continue
+            new = [(a, d), (d, a), (c, b), (b, c)]
+            if any(e in eset for e in new):
+                continue
+            eset -= {(a, b), (b, a), (c, d), (d, c)}
+            eset |= set(new)
+            mutual[i], mutual[j] = (a, d), (c, b)
     H = nx.DiGraph()
     H.add_nodes_from(G.nodes(data=True))
     H.add_edges_from(eset)
@@ -499,7 +578,8 @@ def _score(o, e, pseudo, score, z_min):
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0,
          score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
-         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1):
+         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1,
+         vertical_shard=False, vertical_prior=5.0, alpha_vertical=None):
     """Autoseed-style growth of enriched fragments.
 
     Level k0: all connected k0-node fragments are enumerated. At each level, score =
@@ -520,11 +600,20 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     (autoseed_graph.shoulders.screen_motifs) at significance level alpha, without
     subtracting previously found motifs and with no candidate-count cap; reported score
     is the excess residual (excess for peaks, excess - predicted_skirt for shoulders).
+
+    With vertical_shard=True (requires shoulders=True), suppresses passive dangling-node
+    carry-over from smaller selected motifs by scoring each level k > k0 candidate by its
+    parent-anchored vertical shard excess S_vert(M) = min_{P in parents} (C_0(M) - f_0 * C_0(P))
+    and requiring Bonferroni-calibrated binomial-thinning significance (generalising
+    motifscan's parent-anchored shard rule to graphs).
+
     Returns ({k: [(key, score, obs, expected), ...]}, label_list), or
     (res, label_list, details) when return_details=True.
     """
     if max_step not in (1, 2):
         raise ValueError("max_step must be 1 or 2")
+    if vertical_shard and not shoulders:
+        raise ValueError("vertical_shard=True requires shoulders=True")
     label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
     data = [_prep(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     occ = [_enumerate(d, k0) for d in data]
@@ -532,8 +621,12 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     res = {}
     details = {}
     seed_occ = {}  # k -> list[dict[key, set[frozenset]]] per graph (only last max_step kept)
+    parent_levels = {}  # k -> {key: (obs, null_sum)} for selected motifs
+    att_rates = None
     if shoulders:
-        from .shoulders import screen_motifs
+        from .shoulders import screen_motifs, graph_attachment_rates
+        if vertical_shard:
+            att_rates = graph_attachment_rates(G, label=label, edge_label=edge_label, label_list=label_list)
     for k in range(k0, k_max + 1):
         if k > k0:
             s1 = seed_occ.get(k - 1)
@@ -550,13 +643,22 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
         obs = cnt(occ[0], data[0])
         if shoulders:
             null_cnts = [cnt(o, d) for o, d in zip(occ[1:], data[1:])]
+            p_arg = ({kk: v for kk, v in parent_levels.items() if kk in (k - 1, k - 2)}
+                     if (vertical_shard and k > k0) else None)
             scr = screen_motifs(
                 obs, null_cnts, alpha=alpha, min_count=min_count,
                 undirected=undirected, neighbourhood=neighbourhood,
+                parent_levels=p_arg, attachment_rates=att_rates,
+                vertical_prior=vertical_prior, alpha_vertical=alpha_vertical,
             )
             details[k] = scr
             res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
             seeds = {r["key"] for r in scr["selected"]}
+            if vertical_shard and seeds:
+                parent_levels[k] = {
+                    r["key"]: (int(r["observed"]), float(r["expected"]) * n_null)
+                    for r in scr["selected"]
+                }
         else:
             exp = Counter()
             for o, d in zip(occ[1:], data[1:]):

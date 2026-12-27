@@ -25,7 +25,7 @@ lying near abundant peaks without subtracting or freezing previously discovered 
      skirts under clustered or overlapping graph occurrences.
 """
 from collections import defaultdict
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 import math
 
 import numpy as np
@@ -587,6 +587,170 @@ def _swap_flanks_for_peak(key_a, key_b, edge_vals, sub_group_labels, undirected,
     return d_map
 
 
+def graph_attachment_rates(G, label="label", edge_label=None, label_list=None):
+    """Precompute O(V + E) per-label attachment statistics used as Empirical-Bayes
+    structural priors in vertical shard screening when a parent's null count is small.
+
+    Returns a dict with:
+      - n_lab: {label_code: node_count}
+      - q1_out: {(src_code, dst_code, eval): fraction of src_code nodes with >=1 outgoing edge}
+      - q1_in: {(dst_code, src_code, eval): fraction of dst_code nodes with >=1 incoming edge}
+      - p_edge: {(src_code, dst_code, eval): edge density |E| / (N_src * N_dst)}
+    """
+    base = G.G if hasattr(G, "to_networkx") and hasattr(G, "G") else G
+    if label_list is None:
+        label_list = sorted({base.nodes[u][label] for u in base.nodes}, key=str)
+    code = {l: i for i, l in enumerate(label_list)}
+    n_lab = defaultdict(int)
+    node_code = {}
+    for u in base.nodes:
+        c = code[base.nodes[u][label]]
+        node_code[u] = c
+        n_lab[c] += 1
+    out_has = defaultdict(set)
+    in_has = defaultdict(set)
+    e_cnt = defaultdict(int)
+    H = G.to_networkx() if hasattr(G, "to_networkx") else G
+    for u, v, data in H.edges(data=True):
+        if u == v:
+            continue
+        lu = node_code[u]
+        lv = node_code[v]
+        ev = int(data[edge_label]) if edge_label else 1
+        out_has[(lu, lv, ev)].add(u)
+        in_has[(lv, lu, ev)].add(v)
+        e_cnt[(lu, lv, ev)] += 1
+    q1_out = {k: len(s) / n_lab[k[0]] for k, s in out_has.items() if n_lab[k[0]] > 0}
+    q1_in = {k: len(s) / n_lab[k[0]] for k, s in in_has.items() if n_lab[k[0]] > 0}
+    p_edge = {
+        k: c / (n_lab[k[0]] * n_lab[k[1]])
+        for k, c in e_cnt.items()
+        if n_lab[k[0]] > 0 and n_lab[k[1]] > 0
+    }
+    return dict(n_lab=dict(n_lab), q1_out=q1_out, q1_in=q1_in, p_edge=p_edge)
+
+
+def _q_struct_drop(lab, flat, k, drops, rates, undirected=False):
+    """Structural configuration-model prior probability q_struct(P -> M) for extending
+    an induced parent P = M \\ drops to M."""
+    if not rates:
+        return 0.25 ** len(drops)
+    n_lab = rates["n_lab"]
+    q1_out = rates["q1_out"]
+    q1_in = rates["q1_in"]
+    p_edge = rates["p_edge"]
+    drop_set = set(drops)
+    if len(drops) == 1:
+        w = drops[0]
+        lw = lab[w]
+        inc = []
+        for u in range(k):
+            if u == w:
+                continue
+            eo = flat[u * k + w]
+            ei = flat[w * k + u]
+            if undirected:
+                if eo != 0:
+                    inc.append(("out", lab[u], eo))
+            else:
+                if eo != 0:
+                    inc.append(("out", lab[u], eo))
+                if ei != 0:
+                    inc.append(("in", lab[u], ei))
+        if len(inc) == 1:
+            dr, lu, ev = inc[0]
+            return float(q1_out.get((lu, lw, ev), 0.0) if dr == "out" else q1_in.get((lu, lw, ev), 0.0))
+        lam = float(n_lab.get(lw, 1))
+        for dr, lu, ev in inc:
+            p = p_edge.get((lu, lw, ev), 0.0) if dr == "out" else p_edge.get((lw, lu, ev), 0.0)
+            lam *= p
+        return float(1.0 - math.exp(-max(0.0, lam)))
+    # 2-node extension: product of expected-partner lambdas over added vertices & cross-edges
+    lam = 1.0
+    for w in drops:
+        lam *= float(n_lab.get(lab[w], 1))
+    for w in drops:
+        lw = lab[w]
+        for u in range(k):
+            if u in drop_set:
+                continue
+            eo = flat[u * k + w]
+            ei = flat[w * k + u]
+            if undirected:
+                if eo != 0:
+                    lam *= p_edge.get((lab[u], lw, eo), 0.0)
+            else:
+                if eo != 0:
+                    lam *= p_edge.get((lab[u], lw, eo), 0.0)
+                if ei != 0:
+                    lam *= p_edge.get((lw, lab[u], ei), 0.0)
+    w1, w2 = drops[0], drops[1]
+    eo = flat[w1 * k + w2]
+    ei = flat[w2 * k + w1]
+    if undirected:
+        if eo != 0:
+            lam *= p_edge.get((lab[w1], lab[w2], eo), 0.0)
+    else:
+        if eo != 0:
+            lam *= p_edge.get((lab[w1], lab[w2], eo), 0.0)
+        if ei != 0:
+            lam *= p_edge.get((lab[w2], lab[w1], ei), 0.0)
+    return float(1.0 - math.exp(-max(0.0, lam)))
+
+
+def _vertical_shard_eval(key, obs_m, sn_m, phi_m, parent_levels, rates, prior, undirected, canon):
+    """Evaluate parent-anchored vertical shard excess S_vert(M | P) against all connected
+    induced selected parents P in parent_levels (preferring k - 1; falling back to k - 2
+    when max_step=2 bridged an unenriched intermediate). Returns None if no selected parent
+    is found, else a dict for the strictest parent P* = argmin_P Z_vert(M | P)."""
+    lab, flat = key
+    k = len(lab)
+    c0 = float(max(0.0, prior))
+    best = None
+    for drop_n in (1, 2):
+        pmap = parent_levels.get(k - drop_n)
+        if not pmap:
+            continue
+        kk = k - drop_n
+        if kk < 1:
+            continue
+        found_at_step = False
+        for drops in combinations(range(k), drop_n):
+            drop_set = set(drops)
+            keep = [i for i in range(k) if i not in drop_set]
+            pflat = tuple(flat[i * k + j] for i in keep for j in keep)
+            if not _weakly_connected_flat(pflat, kk):
+                continue
+            plab = tuple(lab[i] for i in keep)
+            pk = canon(plab, pflat, kk)
+            pentry = pmap.get(pk)
+            if pentry is None:
+                continue
+            found_at_step = True
+            obs_p, sn_p = float(pentry[0]), float(pentry[1])
+            qs = _q_struct_drop(lab, flat, k, drops, rates, undirected=undirected)
+            denom = sn_p + c0
+            f0 = min(1.0, (sn_m + c0 * qs) / denom) if denom > 0.0 else min(1.0, qs)
+            sv = float(obs_m) - f0 * obs_p
+            var = (
+                max(1.0, float(phi_m)) * obs_p * f0 * (1.0 - f0)
+                + (obs_p * obs_p * f0 * (1.0 - f0) / denom if denom > 0.0 else 0.0)
+                + 1.0
+            )
+            zv = sv / math.sqrt(var)
+            if best is None or zv < best["vertical_z"]:
+                best = dict(
+                    vertical_excess=sv,
+                    vertical_z=zv,
+                    vertical_p=0.5 * math.erfc(max(0.0, zv) / math.sqrt(2.0)) if zv > 0.0 else 1.0,
+                    vertical_f0=f0,
+                    vertical_parent=pk,
+                )
+        if found_at_step:
+            break
+    return best
+
+
 def screen_motifs(
     obs_counts,
     null_counts=None,
@@ -601,6 +765,10 @@ def screen_motifs(
     eval_all_threshold=2000,
     prefilter_p=0.15,
     stats=None,
+    parent_levels=None,
+    attachment_rates=None,
+    vertical_prior=5.0,
+    alpha_vertical=None,
 ):
     """Calibrated fixed-size peak and multiplicative parallel-slope shoulder screen.
 
@@ -653,6 +821,8 @@ def screen_motifs(
         raise ValueError('neighbourhood must be "edit" or "autoseed"')
     if alpha_skirt is None:
         alpha_skirt = alpha
+    if alpha_vertical is None:
+        alpha_vertical = alpha
 
     if stats is None:
         if null_counts is None:
@@ -669,22 +839,64 @@ def screen_motifs(
     sigma_arr = stats["sigma"]
     phi_arr = stats["phi_trim"]
 
-    scores = {}
+    def emp_p(stratum, score_num):
+        if score_num <= 0.0 or strata == 0:
+            return 1.0
+        return min(1.0, strata * float(np.mean(maxima[stratum] >= score_num)))
+
+    raw_scores = {}
     for k, v in obs_counts.items():
         if int(v) <= 0:
             continue
         i = key_to_idx.get(k)
         if i is not None:
-            scores[k] = int(excess_arr[i])
+            raw_scores[k] = int(excess_arr[i])
+
+    raw_pos_keys = {k for k, z in raw_scores.items() if z > 0}
+    if not raw_pos_keys:
+        return dict(peaks=[], shoulders=[], selected=[], stats=stats)
+
+    ks = {len(k[0]) for k in raw_pos_keys}
+    if len(ks) != 1:
+        raise ValueError(f"screen_motifs expects fragments of a single size k; got {sorted(ks)}")
+    k_size = next(iter(ks))
+
+    canon, canon_cache = _make_canon_cache()
+
+    # Optional parent-anchored vertical shard screening (suppressing passive dangling-node
+    # carry-over from smaller selected motifs, generalising motifscan's parent-anchored shard rule).
+    vert_info = {}
+    n_vert_tested = 0
+    if parent_levels:
+        scores = {}
+        for key, raw_z in raw_scores.items():
+            if raw_z <= 0:
+                continue
+            ik = key_to_idx[key]
+            v = int(obs_arr[ik])
+            tk = int(totals_arr[ik])
+            sn_m = float(tk - v)
+            vi = _vertical_shard_eval(
+                key, v, sn_m, float(phi_arr[ik]), parent_levels,
+                attachment_rates, vertical_prior, undirected, canon,
+            )
+            if vi is not None:
+                vert_info[key] = vi
+                if v >= min_count and emp_p(int(groups_arr[ik]), raw_z) <= alpha:
+                    n_vert_tested += 1
+                eff_z = min(float(raw_z), vi["vertical_excess"] * draws)
+                if eff_z > 0.0:
+                    scores[key] = eff_z
+            else:
+                scores[key] = float(raw_z)
+        vert_cutoff = alpha_vertical / max(1, n_vert_tested)
+    else:
+        scores = raw_scores
+        vert_cutoff = 1.0
 
     pos_keys = {k for k, z in scores.items() if z > 0}
     if not pos_keys:
         return dict(peaks=[], shoulders=[], selected=[], stats=stats)
-
-    ks = {len(k[0]) for k in pos_keys}
-    if len(ks) != 1:
-        raise ValueError(f"screen_motifs expects fragments of a single size k; got {sorted(ks)}")
-    k_size = next(iter(ks))
 
     # Edge and node label alphabets observed in positive-excess fragments
     edge_vals = (0,) + tuple(sorted({int(e) for key in pos_keys for e in key[1] if e != 0}))
@@ -692,7 +904,6 @@ def screen_motifs(
     if node_edits is None:
         node_edits = len(obs_node_labels) > 1
 
-    canon, canon_cache = _make_canon_cache()
     e_slots = _edge_slots(k_size, undirected)
 
     try:
@@ -849,6 +1060,8 @@ def screen_motifs(
     peak_keys, plateau_members = fixed_size_peaks(scores, nb_map)
 
     def z_of(k):
+        if parent_levels:
+            return float(scores.get(k, 0.0))
         i = key_to_idx.get(k)
         return float(excess_arr[i]) if i is not None else 0.0
 
@@ -856,28 +1069,37 @@ def screen_motifs(
         i = key_to_idx.get(k)
         return float(sigma_arr[i]) if i is not None else 0.0
 
-    def emp_p(stratum, score_num):
-        if score_num <= 0.0 or strata == 0:
-            return 1.0
-        return min(1.0, strata * float(np.mean(maxima[stratum] >= score_num)))
+    def _attach_vertical(rec, key):
+        vi = vert_info.get(key)
+        if vi is not None:
+            v_pass = (vi["vertical_excess"] > 0.0 and vi["vertical_p"] <= vert_cutoff)
+            rec["vertical_excess"] = vi["vertical_excess"]
+            rec["vertical_z"] = vi["vertical_z"]
+            rec["vertical_p"] = vi["vertical_p"]
+            rec["vertical_f0"] = vi["vertical_f0"]
+            rec["vertical_parent"] = vi["vertical_parent"]
+            rec["vertical_pass"] = v_pass
+            return v_pass
+        return True
 
     # Build calibrated peak records
     peak_records = []
     for key in sorted(peak_keys, key=lambda x: (-scores[x], x)):
         ik = key_to_idx[key]
-        za = int(scores[key])
+        za = float(scores[key])
+        raw_ea = float(excess_arr[ik]) / draws
         v = int(obs_arr[ik])
         tk = int(totals_arr[ik])
         mu = (tk - v) / draws
         ea = za / draws
         gk = int(groups_arr[ik])
         p_emp = emp_p(gk, za)
-        peak_records.append(dict(
+        rec = dict(
             key=key,
             kind="peak",
             observed=v,
             expected=mu,
-            excess=ea,
+            excess=raw_ea,
             predicted_skirt=0.0,
             residual=ea,
             p=p_emp,
@@ -888,8 +1110,10 @@ def screen_motifs(
             stratum=gk,
             model_type="peak",
             uphill_count=0,
-            significant=(p_emp <= alpha and v >= min_count),
-        ))
+        )
+        v_pass = _attach_vertical(rec, key)
+        rec["significant"] = (p_emp <= alpha and v >= min_count and v_pass)
+        peak_records.append(rec)
 
     shoulder_records = []
     if include_shoulders:
@@ -906,7 +1130,7 @@ def screen_motifs(
             ic = key_to_idx.get(k_cand)
             if ic is None:
                 return False
-            zc = float(excess_arr[ic])
+            zc = z_of(k_cand)
             return (zc > 0.0
                     and zc > 4.0 * float(sigma_arr[ic])
                     and float(np.mean(maxima[int(groups_arr[ic])] >= zc)) <= flank_p_cut)
@@ -1148,7 +1372,7 @@ def screen_motifs(
                     id_ = key_to_idx.get(d)
                     if id_ is None:
                         continue
-                    zd = float(excess_arr[id_])
+                    zd = z_of(d)
                     if (zd > 0.0 and zd < zb and zd > 4.0 * float(sigma_arr[id_])
                             and float(np.mean(maxima[int(groups_arr[id_])] >= zd)) <= flank_p_cut):
                         ed_j = zd / draws
@@ -1198,12 +1422,13 @@ def screen_motifs(
             v = int(obs_arr[ik])
             tk = int(totals_arr[ik])
             mu = (tk - v) / draws
+            raw_ea = float(excess_arr[ik]) / draws
             raw_records.append(dict(
                 key=key,
                 kind="shoulder",
                 observed=v,
                 expected=mu,
-                excess=ea,
+                excess=raw_ea,
                 predicted_skirt=max_pred,
                 residual=res,
                 has_model=has_model,
@@ -1220,13 +1445,14 @@ def screen_motifs(
         for rec in raw_records:
             hm = rec.pop("has_model")
             skirt_pass = (not hm) or (rec["p_skirt"] <= g_cutoff)
+            v_pass = _attach_vertical(rec, rec["key"])
             if rec["residual"] > 0.0 and skirt_pass:
                 p_emp = emp_p(rec["stratum"], rec["residual"] * draws)
             else:
                 p_emp = 1.0
             rec["skirt_pass"] = skirt_pass
             rec["p"] = p_emp
-            rec["significant"] = (p_emp <= alpha and rec["observed"] >= min_count and skirt_pass)
+            rec["significant"] = (p_emp <= alpha and rec["observed"] >= min_count and skirt_pass and v_pass)
             shoulder_records.append(rec)
 
     selected = sorted(
@@ -1538,3 +1764,142 @@ def core_extensions(
     scr["seed_key"] = seed_key
     scr["label_list"] = label_list
     return scr
+
+
+# ---------------------------------------------------------------- Instance-overlap motif families
+
+def _induced_occurrences_vf2(G, key, label, edge_label, label_list, max_sets=5000):
+    """Fast VF2 induced subgraph occurrence finder for a single labelled fragment key.
+    Avoids O(|E|^k) full ESU enumeration when querying specific motifs at k >= 5."""
+    import networkx as nx
+    lab, flat = key
+    k = len(lab)
+    M = nx.DiGraph()
+    for i, lc in enumerate(lab):
+        M.add_node(i, _lab=label_list[lc])
+    for i in range(k):
+        for j in range(k):
+            ev = flat[i * k + j]
+            if ev != 0:
+                M.add_edge(i, j, _e=ev)
+
+    # Build lightweight induced-match view restricted to nodes whose label appears in key
+    needed = {label_list[lc] for lc in lab}
+    sub_nodes = [u for u in G.nodes if G.nodes[u][label] in needed]
+    H = nx.DiGraph()
+    for u in sub_nodes:
+        H.add_node(u, _lab=G.nodes[u][label])
+    sub_set = set(sub_nodes)
+    for u, v, data in G.edges(data=True):
+        if u != v and u in sub_set and v in sub_set:
+            ev = int(data[edge_label]) if edge_label else 1
+            H.add_edge(u, v, _e=ev)
+
+    nm = lambda a, b: a["_lab"] == b["_lab"]
+    em = (lambda a, b: a["_e"] == b["_e"]) if edge_label else None
+    gm = nx.algorithms.isomorphism.DiGraphMatcher(H, M, node_match=nm, edge_match=em)
+    sets = set()
+    for mp in gm.subgraph_isomorphisms_iter():
+        # Verify exact induced adjacency (subgraph_isomorphisms_iter already checks induced in nx!)
+        fs = frozenset(mp.keys())
+        if fs not in sets:
+            sets.add(fs)
+            if max_sets is not None and len(sets) >= max_sets:
+                break
+    return [tuple(s) for s in sets]
+
+
+def motif_families(G, keys, label="label", edge_label=None, overlap_threshold=0.5, threads=0, max_sets=5000):
+    """Group selected motifs by physical neuron-set overlap in G.
+
+    Prevents a single dense physical module from appearing as dozens of overlapping
+    induced views: for each motif key (of any size k), collects the set of physical nodes
+    participating in its induced occurrences in G (using fast VF2 subgraph matching at
+    k >= 5 or C occurrences at k <= 4), computes the symmetric Szymkiewicz-Simpson
+    overlap coefficient |N_i & N_j| / min(|N_i|, |N_j|), and returns connected
+    components above ``overlap_threshold``, preserving input priority order (the first key
+    in each component is its representative).
+    """
+    from . import graph_motifs as _py
+    try:
+        from . import fastmotifs as _fm
+    except Exception:
+        _fm = None
+
+    key_list = list(keys)
+    if not key_list:
+        return []
+    label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
+    by_k = defaultdict(list)
+    for k in key_list:
+        by_k[len(k[0])].append(k)
+
+    node_sets = {}
+    occ_counts = {}
+    for k_sz, ks in by_k.items():
+        if _fm is not None and k_sz <= 4 and k_sz <= _fm.KMAX:
+            for mk in ks:
+                occs = _fm.occurrences(G, [mk], k_sz, label=label, edge_label=edge_label, threads=threads)
+                occ_counts[mk] = len(occs)
+                ns = set()
+                for tup in occs:
+                    ns.update(tup)
+                node_sets[mk] = ns
+        else:
+            for mk in ks:
+                occs = _induced_occurrences_vf2(G, mk, label, edge_label, label_list, max_sets=max_sets)
+                occ_counts[mk] = len(occs)
+                ns = set()
+                for tup in occs:
+                    ns.update(tup)
+                node_sets[mk] = ns
+
+    n = len(key_list)
+    parent = list(range(n))
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for i in range(n):
+        ni = node_sets[key_list[i]]
+        if not ni:
+            continue
+        for j in range(i + 1, n):
+            nj = node_sets[key_list[j]]
+            if not nj:
+                continue
+            inter = len(ni & nj)
+            ov = inter / min(len(ni), len(nj))
+            if ov >= overlap_threshold:
+                union(i, j)
+
+    comps = defaultdict(list)
+    for i in range(n):
+        comps[find(i)].append(i)
+
+    families = []
+    for root in sorted(comps):
+        idxs = comps[root]
+        members = [key_list[i] for i in idxs]
+        union_nodes = set()
+        for mk in members:
+            union_nodes.update(node_sets[mk])
+        rep = members[0]
+        families.append(dict(
+            representative=rep,
+            members=members,
+            size=len(members),
+            n_neurons=len(union_nodes),
+            rep_neurons=len(node_sets[rep]),
+            rep_occurrences=occ_counts[rep],
+        ))
+    return families

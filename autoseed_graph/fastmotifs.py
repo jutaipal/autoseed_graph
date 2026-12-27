@@ -72,6 +72,12 @@ _L.null_undirected.restype = C.c_int64
 _L.null_reciprocal.argtypes = [C.c_int64, _P(np.int32), _P(np.int32), C.c_int64, _P(np.int32), _P(np.int32),
                                C.c_int64, C.c_uint64]
 _L.null_reciprocal.restype = C.c_int64
+_L.null_reciprocal_grouped.argtypes = [
+    C.c_int64, _P(np.int32), _P(np.int32), _P(np.int32), _P(np.int64), _P(np.int64),
+    C.c_int64, _P(np.int32), _P(np.int32), _P(np.int32), _P(np.int64), _P(np.int64), _P(np.uint8),
+    C.c_int64, C.c_uint64,
+]
+_L.null_reciprocal_grouped.restype = C.c_int64
 
 
 class NullGraph:
@@ -173,15 +179,62 @@ def randomized_undirected(G, swaps_per_edge=10, seed=None, group=None, frozen=No
     return NullGraph(G, nodes, np.concatenate([ua, ub]), np.concatenate([ub, ua]), np.concatenate([e_of, e_of]), acc)
 
 
-def randomized_reciprocal(G, swaps_per_edge=10, seed=None):
-    """C version of graph_motifs.randomized_reciprocal (keeps mutual partners; edge attributes dropped)."""
+def randomized_reciprocal(G, swaps_per_edge=10, seed=None, group=None, frozen=None):
+    """C version of graph_motifs.randomized_reciprocal (keeps mutual partners; edge attributes dropped).
+    Supports optional group(u, v, edge_data) -> hashable (preserving per-group single degrees and
+    per-group mutual partner counts) and frozen edge set."""
     nodes = list(G.nodes); idx = {u: i for i, u in enumerate(nodes)}
     E = {(idx[a], idx[b]) for a, b in G.edges if a != b}
     mutual = [(a, b) for a, b in E if (b, a) in E and a < b]
     single = [(a, b) for a, b in E if (b, a) not in E]
     sa = np.array([a for a, b in single], np.int32); sb = np.array([b for a, b in single], np.int32)
-    pa = np.array([a for a, b in mutual], np.int32); pb = np.array([b for a, b in mutual], np.int32)
-    acc = _L.null_reciprocal(len(sa), sa, sb, len(pa), pa, pb, swaps_per_edge, _seed64(seed))
+    if group is None and frozen is None:
+        pa = np.array([a for a, b in mutual], np.int32); pb = np.array([b for a, b in mutual], np.int32)
+        acc = _L.null_reciprocal(len(sa), sa, sb, len(pa), pa, pb, swaps_per_edge, _seed64(seed))
+    else:
+        single_edges = [(nodes[a], nodes[b]) for a, b in single]
+        sgof, sgorder, sgstart = _groups(G, single_edges, group, frozen)
+        fz_und = {frozenset(e) for e in frozen} if frozen else set()
+        rank_map = {}
+        def _grank(g):
+            r = rank_map.get(g)
+            if r is None:
+                r = len(rank_map)
+                rank_map[g] = r
+            return r
+        pa_l, pb_l, pg_raw, psym_l = [], [], [], []
+        for a, b in mutual:
+            ua, ub = nodes[a], nodes[b]
+            if group:
+                r1 = _grank(group(ua, ub, G.edges[ua, ub]))
+                r2 = _grank(group(ub, ua, G.edges[ub, ua]))
+                if r1 > r2:
+                    a, b = b, a
+                    ua, ub = ub, ua
+                    r1, r2 = r2, r1
+                g = (r1, r2)
+                sym = 1 if r1 == r2 else 0
+            else:
+                g = 0
+                sym = 1
+            pa_l.append(a); pb_l.append(b)
+            pg_raw.append(None if frozenset((ua, ub)) in fz_und else g)
+            psym_l.append(sym)
+        p_ids = {g: i for i, g in enumerate(dict.fromkeys(g for g in pg_raw if g is not None))}
+        pgof = np.array([-1 if g is None else p_ids[g] for g in pg_raw], np.int32)
+        png = int(pgof.max()) + 1 if len(pgof) and pgof.max() >= 0 else 0
+        pgorder = np.argsort(pgof, kind="stable").astype(np.int64)
+        pgorder = pgorder[pgof[pgorder] >= 0]
+        pgstart = np.zeros(png + 1, np.int64)
+        np.add.at(pgstart, pgof[pgof >= 0] + 1, 1)
+        pgstart = np.cumsum(pgstart)
+        pa = np.array(pa_l, np.int32); pb = np.array(pb_l, np.int32)
+        psym = np.array(psym_l, np.uint8)
+        acc = _L.null_reciprocal_grouped(
+            len(sa), sa, sb, sgof, sgorder, sgstart,
+            len(pa), pa, pb, pgof, pgorder, pgstart, psym,
+            swaps_per_edge, _seed64(seed),
+        )
     src = np.concatenate([sa, pa, pb]); dst = np.concatenate([sb, pb, pa])
     return NullGraph(G, nodes, src, dst, np.full(len(src), -1, np.int64), acc)
 
@@ -404,22 +457,32 @@ def _ext_multi(fn, g, kt, rows1, seed1, n_seed1, rows2, seed2, n_seed2, allowed,
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0, threads=0,
          n_parts=1, score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
-         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1, on_level=None):
+         undirected=False, neighbourhood="autoseed", return_details=False, max_step=1, on_level=None,
+         vertical_shard=False, vertical_prior=5.0, alpha_vertical=None):
     """Same as graph_motifs.grow (identical results). With shoulders=False (default), data
     fragments below min_count and null fragments absent from the data are never transferred to
     Python. With shoulders=True, all fragments in data and nulls are counted symmetrically so
     stratified empirical-null max-statistics remain exactly exchangeable. With max_step=2,
     level k combines 1-node extensions from k - 1 and 2-node extensions from k - 2 in C
-    (disjoint passes sharing one MNI/count table). Extensions are counted in C without being
-    stored; only occurrences of the active seeds are kept (memory-bounded)."""
+    (disjoint passes sharing one MNI/count table). With vertical_shard=True (requires
+    shoulders=True), suppresses passive dangling-node carry-over from smaller selected motifs
+    using parent-anchored vertical shard excess and Bonferroni-calibrated thinning significance.
+    Extensions are counted in C without being stored; only occurrences of the active seeds are
+    kept (memory-bounded)."""
     if max_step not in (1, 2):
         raise ValueError("max_step must be 1 or 2")
+    if vertical_shard and not shoulders:
+        raise ValueError("vertical_shard=True requires shoulders=True")
     _check_k(k0); _check_k(k_max)
     label_list = _label_list(G, label)
     gs = [_Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     n_null = len(null_graphs)
+    parent_levels = {}
+    att_rates = None
     if shoulders:
-        from .shoulders import StreamingNullStats, screen_motifs
+        from .shoulders import StreamingNullStats, screen_motifs, graph_attachment_rates
+        if vertical_shard:
+            att_rates = graph_attachment_rates(G, label=label, edge_label=edge_label, label_list=label_list)
     seed_state = {}  # k -> (seed_rows_per_graph, sk, ns) or None
     res = {}
     details = {}
@@ -459,13 +522,22 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
                     dec_obs = row_d
                 del raw, row_d
             stats = acc.finalize()
+            p_arg = ({kk: v for kk, v in parent_levels.items() if kk in (k - 1, k - 2)}
+                     if (vertical_shard and k > k0) else None)
             scr = screen_motifs(
                 dec_obs, alpha=alpha, min_count=min_count,
                 undirected=undirected, neighbourhood=neighbourhood, stats=stats,
+                parent_levels=p_arg, attachment_rates=att_rates,
+                vertical_prior=vertical_prior, alpha_vertical=alpha_vertical,
             )
             details[k] = scr
             res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
             seeds = [_key_bytes(r["key"]) for r in scr["selected"]]
+            if vertical_shard and scr["selected"]:
+                parent_levels[k] = {
+                    r["key"]: (int(r["observed"]), float(r["expected"]) * n_null)
+                    for r in scr["selected"]
+                }
         else:
             if k == k0:
                 obs0 = _count(gs[0], k0, None, min_count, threads, n_parts, support)

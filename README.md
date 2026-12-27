@@ -43,12 +43,16 @@ Around this core:
   flank guard, and quasi-Poisson overdispersion scaling $\hat{\phi}_{\text{trim}}$). For example,
   on a signed regulatory graph with both a dominant coherent feed-forward loop and a rarer
   1-sign-edit incoherent feed-forward loop, `shoulders=True` recovers both in a single pass.
-- **Graph-PWMs & core extensions** (`graph_pwm`, `graph_pwms`, `core_extensions`): builds
-  AutoSeed-style probabilistic graph motifs (per-node label and per-edge state probabilities with
-  Orbit-Stabilizer multiplicity correction and Shannon IC) from each seed's 1-edit neighbourhood
-  while excluding other selected peaks and shoulders; `core_extensions` locally extends a single
-  seed with `added_degree` / `is_dangling_leaf` diagnostics (`min_added_degree=2` filters out
-  1-edge dangling-leaf shadows on small cores).
+- **Graph-PWMs, vertical shard & motif families** (`graph_pwm`, `graph_pwms`, `core_extensions`,
+  `vertical_shard=True`, `motif_families`): builds AutoSeed-style probabilistic graph motifs
+  (per-node label and per-edge state probabilities with Orbit-Stabilizer multiplicity correction
+  and Shannon IC) from each seed's 1-edit neighbourhood while excluding other selected peaks and
+  shoulders; `vertical_shard=True` in `grow(..., shoulders=True)` generalises `motifscan`'s
+  parent-anchored shard rule to graphs, suppressing passive dangling-node carry-over from smaller
+  selected motifs via parent-conditional excess $S_{\text{vert}}(M) = \min_P (C_0(M) - \hat{f}_0 C_0(P))$
+  and Bonferroni-calibrated binomial-thinning significance; `motif_families` groups overlapping
+  induced views of one physical module by neuron-set overlap; `core_extensions` locally extends a
+  single seed with `added_degree` / `is_dangling_leaf` diagnostics (`min_added_degree=2`).
 - **Repeated-unit families** (`twin_families`): many motifs come in variable sizes: two TFs sharing
   n targets (bi-fan), a feed-forward loop with n shared outputs, n TFs co-regulating the same genes.
   For a motif and one of its roles whose nodes are structural twins (same label, same edges to the
@@ -71,7 +75,9 @@ Around this core:
   - `randomized(G, group=, frozen=)`: directed edge swaps (Maslov & Sneppen 2002), only within
     groups such as (edge label) or (source type, target type, sign, spatial bin).
   - `randomized_undirected(G, group=, frozen=)`: the same for undirected edges.
-  - `randomized_reciprocal(G)`: directed, also keeps each node's number of mutual partners.
+  - `randomized_reciprocal(G, group=, frozen=)`: directed, also keeps each node's number of
+    mutual partners (per group, preserving both unidirectional and bidirectional cell-type-pair
+    degrees while keeping asymmetric mutual-pair orientations intact).
   - `permuted_labels(G, tol=, stratum=)`: the same wiring with node labels swapped (within strata)
     while the type-to-type edge table stays within `tol`.
   - `frozen` edges never move. Freezing all occurrences of the motifs found so far gives the graph

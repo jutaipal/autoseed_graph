@@ -1183,6 +1183,45 @@ int64_t null_reciprocal(int64_t ms, int32_t *sa, int32_t *sb, int64_t mp, int32_
     return acc;
 }
 
+/* grouped reciprocal: preserves per-group single in/out degrees and per-group mutual partner counts.
+   Mutual pairs (pa[i], pb[i]) are canonically oriented by group rank; psym[i]=1 allows random flips
+   within symmetric mutual groups (e.g. same node label), psym[i]=0 keeps endpoint orientation
+   (e.g. asymmetric type pair A <-> B). */
+int64_t null_reciprocal_grouped(int64_t ms, int32_t *sa, int32_t *sb,
+                                const int32_t *sgof, const int64_t *sgorder, const int64_t *sgstart,
+                                int64_t mp, int32_t *pa, int32_t *pb,
+                                const int32_t *pgof, const int64_t *pgorder, const int64_t *pgstart,
+                                const uint8_t *psym, int64_t swaps_per_edge, uint64_t seed) {
+    rng_t r; rng_seed(&r, seed);
+    eset_t e; es_init(&e, ms + 2 * mp);
+    for (int64_t i = 0; i < ms; i++) es_add(&e, DKEY(sa[i], sb[i]));
+    for (int64_t i = 0; i < mp; i++) { es_add(&e, DKEY(pa[i], pb[i])); es_add(&e, DKEY(pb[i], pa[i])); }
+    int64_t acc = 0;
+    for (int64_t t = 0; ms > 0 && t < swaps_per_edge * ms; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)ms), j;
+        if (sgof[i] < 0) continue;
+        pick_partner(&r, sgof, sgorder, sgstart, i, &j);
+        int32_t a = sa[i], b = sb[i], c = sa[j], d = sb[j];
+        if (a == d || c == b || es_has(&e, DKEY(a, d)) || es_has(&e, DKEY(d, a)) || es_has(&e, DKEY(c, b)) || es_has(&e, DKEY(b, c))) continue;
+        es_del(&e, DKEY(a, b)); es_del(&e, DKEY(c, d)); es_add(&e, DKEY(a, d)); es_add(&e, DKEY(c, b));
+        sb[i] = d; sb[j] = b; acc++;
+    }
+    for (int64_t t = 0; mp > 0 && t < swaps_per_edge * mp; t++) {
+        int64_t i = (int64_t)rng_below(&r, (uint64_t)mp), j;
+        if (pgof[i] < 0) continue;
+        pick_partner(&r, pgof, pgorder, pgstart, i, &j);
+        int32_t a = pa[i], b = pb[i], c = pa[j], d = pb[j];
+        if (psym[i] && (rng_next(&r) >> 63)) { int32_t x = c; c = d; d = x; }
+        if (a == c || b == d || a == d || c == b) continue;
+        if (es_has(&e, DKEY(a, d)) || es_has(&e, DKEY(d, a)) || es_has(&e, DKEY(c, b)) || es_has(&e, DKEY(b, c))) continue;
+        es_del(&e, DKEY(a, b)); es_del(&e, DKEY(b, a)); es_del(&e, DKEY(pa[j], pb[j])); es_del(&e, DKEY(pb[j], pa[j]));
+        es_add(&e, DKEY(a, d)); es_add(&e, DKEY(d, a)); es_add(&e, DKEY(c, b)); es_add(&e, DKEY(b, c));
+        pa[i] = a; pb[i] = d; pa[j] = c; pb[j] = b; acc++;
+    }
+    es_free(&e);
+    return acc;
+}
+
 void free_result(result_t *r) {
     if (!r) return;
     free(r->keys); free(r->counts); free(r->rows); free(r);
