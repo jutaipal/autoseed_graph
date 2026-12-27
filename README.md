@@ -31,6 +31,16 @@ Around this core:
 - **Growing** (`grow`): local maxima at k nodes are extended by one node at a time, re-scored, and
   the local maxima at k+1 kept, like extending a seed. Counts are exact; at k > k0 the maxima are
   taken among the grown candidates only (greedy). Extensions are counted without being stored.
+- **Calibrated shoulders** (`shoulders=True`, `screen_motifs`): detects genuine rare motifs lying
+  1–2 edits from abundant peaks without subtracting or freezing previously discovered motifs, and
+  with no candidate-count cap. Local maxima use exact integer background-corrected excess counts
+  (never enrichment ratios), calibrated with a stratified empirical-null max-statistic across the
+  observed and null graphs. Non-peak positive-excess fragments are tested against local
+  multiplicative parallel-slope skirt predictors along commuting edge and node-label edits (with
+  Orbit-Stabilizer conservation, leave-one-out flank guard, and quasi-Poisson overdispersion
+  scaling $\hat{\phi}_{\text{trim}}$). For example, on a signed regulatory graph with both a
+  dominant coherent feed-forward loop and a rarer 1-sign-edit incoherent feed-forward loop,
+  `shoulders=True` recovers both in a single pass.
 - **Repeated-unit families** (`twin_families`): many motifs come in variable sizes: two TFs sharing
   n targets (bi-fan), a feed-forward loop with n shared outputs, n TFs co-regulating the same genes.
   For a motif and one of its roles whose nodes are structural twins (same label, same edges to the
@@ -122,6 +132,7 @@ directed and undirected graphs. The script uses the C null graphs when the C cor
 | `--score` | `ratio` finds rare, strongly enriched motifs (good for regulatory networks); `excess` favours abundant ones and can pick ubiquitous fan-outs |
 | `--n-null`, `--z-min` | many fragment types are tested, so a few pass z >= 3 by chance. In the synthetic test above, 20 nulls and z >= 3 give 5 spurious maxima, 50 nulls give 2 (z 3.0-3.1), and 50 nulls with z >= 4 give only the planted motif; but z >= 4 also removes the real, modest E. coli feed-forward loop (z about 4). Use 50+ nulls, z >= 4 for screening, and treat motifs near the threshold as candidates; replicate data (e.g. two experiments, or left and right brain) is the best check |
 | `--rounds` | keep-features rounds: each round freezes the occurrences of the motifs found so far, so motifs that were neighbours of a stronger motif can appear |
+| `--shoulders`, `--alpha` | calibrated exact-excess local maxima + multiplicative parallel-slope shoulder detection (`--alpha 0.05` default): detects rare 1–2-edit neighbours of abundant motifs in one pass without freezing them, with empirical FWER control; use `--n-null 99` or more (`199` recommended) so the stratified empirical max-statistic has resolution at `alpha = 0.05` |
 | null model | degree-preserving within edge-label groups by default; `--group-labels` also keeps type-to-type wiring (e.g. TF -> TF vs TF -> gene), recommended when node types have different roles; `--null reciprocal` (directed, no edge labels) keeps mutual pairs |
 | `--collapse-twins` | merge structural twins first; recommended for gene-level regulatory networks, where operon genes are exact copies of each other |
 | `--families` | `all3`: repeated-unit families for every 3-node motif with enough support; `maxima`: for the local maxima found. Written to `<out>.families.csv` (motif, core, repeated role, size n, observed and expected cores) |
@@ -139,6 +150,13 @@ res, labels = fm.grow(G, nulls, 3, 4, edge_label="sign", min_count=10, score="ra
                       support="mni")
 for key, score, observed, expected in res[3]:
     node_labels, A = ag.fragment_arrays(key)   # label codes (index into labels), A[i, j] = edge i -> j
+
+# Calibrated excess maxima + multiplicative parallel-slope shoulders (no feature subtraction):
+nulls = [fm.randomized(G, seed=s, group=lambda u, v, d: d["sign"]) for s in range(199)]
+res, labels, details = fm.grow(G, nulls, 3, 4, edge_label="sign", min_count=5, support="mni",
+                               shoulders=True, alpha=0.05, return_details=True)
+for r in details[3]["selected"]:
+    print(r["kind"], r["observed"], r["expected"], r["predicted_skirt"], r["residual"], r["p"])
 ```
 
 Grid version: `ag.kmer_nd.count_patches(arrays, shape, mask=...)` and
@@ -309,6 +327,13 @@ and C3 on the other. T5 shows the same with Tm9 on one side and Tm1/Tm2 toward t
   established benchmark.
 - Families: edges among the nodes filling the repeated role are not checked; with `--undirected`,
   `--group-labels` is not available.
+- Calibrated shoulders (`shoulders=True`, `screen_motifs`): with 5 pooled-total strata the smallest
+  achievable stratified empirical $p$-value is `strata / (n_null + 1)`, so use at least 99 null
+  graphs (199+ recommended) for `alpha = 0.05`; because observed and null graphs are counted
+  symmetrically to preserve exact exchangeability, `shoulders=True` counts all fragments in each
+  null graph rather than restricting nulls to observed keys. Unmodelled direct-jump spill and
+  1-edit dangling-leaf shadows on very small cores ($k = 3\text{–}4$) remain identifiability limits
+  when no orthogonal flank exists.
 
 ## References
 

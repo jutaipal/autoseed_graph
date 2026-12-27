@@ -1,5 +1,35 @@
 # Changes
 
+## v0.1.4 (2026-12-27)
+
+- Multiplicative parallel-slope shoulder detection and stratified empirical-null calibration
+  (`autoseed_graph.shoulders`: `screen_motifs`, `empirical_null_stats`, `edit_neighbours`,
+  `parallel_squares`): finds genuine rare motifs adjacent to abundant peaks without freezing
+  or subtracting previously discovered motifs, and with no candidate-count cap.
+  - Local maxima use exact integer background-corrected excess counts
+    $Z_{r,k} = (D + 1) H_{r,k} - T_k$ (never enrichment ratios) at fixed size $k$.
+  - Non-peak positive-excess fragments are evaluated along commuting local graph-edit squares
+    (single directed/undirected edge edits and single node-label substitutions): 2-edit uphill
+    squares and 1-edit uphill peak flanks with Orbit-Stabilizer conservation, signed flank sums,
+    and a leave-one-out flank guard ($\ge 3$ flanks).
+  - Sampling variance of large predicted skirts under clustered/overlapping occurrences is
+    controlled with a Bonferroni-gated quasi-Poisson one-sided $G$-test scaled by
+    permutation-invariant leave-max-out empirical overdispersion $\hat{\phi}_{\text{trim}}$.
+  - Both peaks and slope residuals are calibrated against the unified stratified empirical-null
+    max-statistic $M_{g,r} = \max_{k \in g} Z_{r,k}$ (preserving finite-sample exchangeability
+    and FWER control under global and composite nulls).
+- `graph_motifs.grow` and `fastmotifs.grow`: optional `shoulders=True`, `alpha=0.05`,
+  `undirected=False`, `neighbourhood="autoseed"|"edit"`, `return_details=False` (fully
+  backwards-compatible when `shoulders=False`; symmetric counting in C and Python gives
+  identical results for both `"sets"` and `"mni"`).
+- `examples/mine_graph.py`: `--shoulders`, `--alpha`, `--neighbourhood`.
+- Tests (`tests/check_shoulders.py`, `tests/test_all.py`): exact `empirical_null_stats` vs
+  dense reference and row-permutation invariance, Orbit-Stabilizer conservation and commuting
+  squares, synthetic FWER/shoulder suite (global null, delta peak, 10,000:1 sharp 1-edit,
+  two-rival saddle, 1%/5% fuzzy skirts, overdispersed $\phi \approx 5$ skirts, >128 candidates),
+  planted signed directed (coherent + incoherent FFL in one pass) and undirected multi-label
+  graphs, C == Python equivalence for `grow(..., shoulders=True)`, and `mine_graph.py --shoulders`.
+
 ## v0.1.3 (2026-12-12)
 
 - Repeated-unit families: `twin_families` / `twin_families_many` (C) and `graph_motifs.twin_families`

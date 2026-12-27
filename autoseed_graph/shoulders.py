@@ -1,0 +1,1098 @@
+"""Multiplicative parallel-slope shoulder detection and stratified empirical-null calibration.
+
+Generalises the local-maximum motif rule to detect genuine rare motifs ("shoulders")
+lying near abundant peaks without subtracting or freezing previously discovered features:
+
+1. Exact integer background-corrected excess counts (never enrichment ratios) define
+   local maxima at fixed fragment size k:
+       Z_{r, k} = (D + 1) * H_{r, k} - T_k,   T_k = sum_{r=0}^D H_{r, k},
+   so Z_{0, k} = D * (O_k - mean(N_k)).
+2. Stratified empirical-null max-statistic calibration pools fragments by permutation-
+   invariant total count T_k >= (D + 1) * c and computes M_{g, r} = max_{k in g} Z_{r, k},
+   yielding finite-sample calibrated FWER p-values across both peaks and slope residuals
+   without constructing the full motif-space graph and with no candidate-count cap.
+3. Multiplicative parallel-slope skirt predictors evaluate non-peak positive-excess
+   fragments along commuting local graph-edit squares (single edge edits, single
+   node-label substitutions, and optionally shared-(k-1)-core edits across node swaps):
+   - 2-edit uphill squares (d > max(b, c) > 0): predicts skirt b * c / d (exact for
+     product-form fuzzy skirts and conservative on linear ramps).
+   - 1-edit (and 1-node-swap) uphill peak flanks: groups orthogonal parallel steps by
+     unique canonical flank d (Orbit-Stabilizer conservation), sums signed excess across
+     split c-orbits, applies a leave-one-out min-ratio flank guard when >= 3 flanks exist,
+     and predicts b * max(0, sum c) / (sum d).
+   - Quasi-Poisson one-sided 2x2 G-test scaled by permutation-invariant leave-max-out
+     empirical overdispersion phi_trim controls sampling variance of large predicted
+     skirts under clustered or overlapping graph occurrences.
+"""
+from collections import defaultdict
+from itertools import permutations, product
+import math
+
+import numpy as np
+
+from .graph_motifs import WILD, _rank
+
+_DEFAULT_STRATA_CUTS = (1, 4, 16, 64)
+
+
+def excess_numerator(observed, null_sum, n_null):
+    """Exact integer excess numerator Z_0 = D * O - sum(N) = D * (O - mean(N))."""
+    return int(n_null) * int(observed) - int(null_sum)
+
+
+def g_stat_2x2(a, b, c, d):
+    """One-sided signed G-statistic (2 * LLR) for a * d > b * c in [[b, a], [d, c]]."""
+    if a <= 0.0 or b <= 0.0 or d <= 0.0:
+        return 0.0
+    if a * d <= b * c:
+        return 0.0
+    tot = a + b + c + d
+    r0, r1 = b + a, d + c
+    c0, c1 = b + d, a + c
+    g = 0.0
+    for obs, exp in ((a, r0 * c1 / tot), (b, r0 * c0 / tot),
+                     (c, r1 * c1 / tot), (d, r1 * c0 / tot)):
+        if obs > 0.0 and exp > 0.0:
+            g += 2.0 * obs * math.log(obs / exp)
+    return g
+
+
+def p_from_g(g):
+    """One-sided chi2_1 p-value for a non-negative G-statistic."""
+    return 0.5 * math.erfc(math.sqrt(max(0.0, g) * 0.5))
+
+
+def _g_stat_pred(a, pred, var_pred):
+    """One-sided 1-df Poisson likelihood-ratio G-statistic for a > pred when pred has
+    delta-method variance var_pred (reduces to 1-sample Poisson deviance as var_pred -> 0)."""
+    if a <= 0.0 or a <= pred:
+        return 0.0
+    if pred <= 0.0:
+        return float("inf")
+    if var_pred <= 1e-12 * pred * pred:
+        return 2.0 * (a * math.log(a / pred) - (a - pred))
+    k_eff = (pred * pred) / var_pred
+    mu = pred * (a + k_eff) / (pred + k_eff)
+    g = 0.0
+    if a > 0.0 and mu > 0.0:
+        g += 2.0 * a * math.log(a / mu)
+    mu_ref = k_eff * (mu / pred)
+    if k_eff > 0.0 and mu_ref > 0.0:
+        g += 2.0 * k_eff * math.log(k_eff / mu_ref)
+    return max(0.0, g)
+
+
+def _weakly_connected_flat(flat, k):
+    """Fast weak-connectivity test on a flat length-(k*k) adjacency sequence."""
+    if k <= 1:
+        return True
+    seen = 1
+    stack = [0]
+    count = 1
+    while stack:
+        i = stack.pop()
+        row = i * k
+        for j in range(k):
+            bit = 1 << j
+            if not (seen & bit) and (flat[row + j] or flat[j * k + i]):
+                seen |= bit
+                count += 1
+                if count == k:
+                    return True
+                stack.append(j)
+    return count == k
+
+
+def _colour_cells(labels, flat, k):
+    """Isomorphism-invariant colour refinement cells of a k-node labelled digraph."""
+    colors = _rank(labels)
+    while True:
+        sig = []
+        for i in range(k):
+            row = i * k
+            out_s = tuple(sorted((flat[row + j], colors[j]) for j in range(k) if flat[row + j]))
+            in_s = tuple(sorted((flat[j * k + i], colors[j]) for j in range(k) if flat[j * k + i]))
+            sig.append((colors[i], out_s, in_s))
+        new = _rank(sig)
+        if len(set(new)) == len(set(colors)):
+            break
+        colors = new
+    return [[i for i in range(k) if colors[i] == c] for c in sorted(set(colors))]
+
+
+def _canonical_flat(labels, flat, k):
+    """Exact canonical key (tuple_labels, tuple_flat_adj) matching graph_motifs.canonical."""
+    cells = _colour_cells(labels, flat, k)
+    best = None
+    for parts in product(*(permutations(c) for c in cells)):
+        p = [i for part in parts for i in part]
+        clab = tuple(labels[i] for i in p)
+        cflat = tuple(flat[i * k + j] for i in p for j in p)
+        key = (clab, cflat)
+        if best is None or key < best:
+            best = key
+    return best
+
+
+def _canonical_orders_flat(labels, flat, k, limit=256):
+    """Return (canonical_key, list_of_canonical_node_orders) for a k-node labelled digraph."""
+    cells = _colour_cells(labels, flat, k)
+    best = None
+    orders = []
+    for parts in product(*(permutations(c) for c in cells)):
+        p = [i for part in parts for i in part]
+        clab = tuple(labels[i] for i in p)
+        cflat = tuple(flat[i * k + j] for i in p for j in p)
+        key = (clab, cflat)
+        if best is None or key < best:
+            best = key
+            orders = [p]
+        elif key == best and len(orders) < limit:
+            orders.append(p)
+    return best, orders
+
+
+def _make_canon_cache():
+    """Return a memoised canonicalisation helper (uses C core for highly symmetric k <= 10)."""
+    try:
+        from . import fastmotifs as _fm
+    except Exception:
+        _fm = None
+    cache = {}
+
+    def canon(labels, flat, k):
+        raw = (labels, flat)
+        hit = cache.get(raw)
+        if hit is not None:
+            return hit
+        if _fm is not None and 6 <= k <= 10 and all(0 <= x < 65535 for x in labels):
+            cells = _colour_cells(labels, flat, k)
+            if max(len(c) for c in cells) >= 5:
+                res = _fm.canonical_c(labels, np.asarray(flat, dtype=np.int8).reshape(k, k))
+                cache[raw] = res
+                return res
+        res = _canonical_flat(labels, flat, k)
+        cache[raw] = res
+        return res
+
+    return canon
+
+
+def _apply_edits(labels, flat, k, edits, undirected, canon):
+    """Apply one or more single-slot edits to (labels, flat) and return canonical key or None.
+
+    Each edit is either:
+      - ("e", u, v, new_val): set edge (u, v) (and (v, u) if undirected) to new_val
+      - ("n", v, new_lab):    set node v's label to new_lab
+    Returns None if any edge deletion disconnects the k-node fragment.
+    """
+    nlab = list(labels)
+    nflat = list(flat)
+    check_conn = False
+    for ed in edits:
+        if ed[0] == "e":
+            _, u, v, val = ed
+            if val == 0 and nflat[u * k + v] != 0:
+                check_conn = True
+            nflat[u * k + v] = val
+            if undirected:
+                nflat[v * k + u] = val
+        else:
+            _, v, val = ed
+            nlab[v] = val
+    if check_conn and not _weakly_connected_flat(nflat, k):
+        return None
+    return canon(tuple(nlab), tuple(nflat), k)
+
+
+def _edge_slots(k, undirected):
+    if undirected:
+        return [(u, v) for u in range(k) for v in range(u + 1, k)]
+    return [(u, v) for u in range(k) for v in range(k) if u != v]
+
+
+def _all_single_edits(labels, flat, k, edge_vals, node_labels, undirected):
+    """List of (slot_id, edit_tuple) for all elementary single-slot edits on (labels, flat)."""
+    out = []
+    for u, v in _edge_slots(k, undirected):
+        cur = flat[u * k + v]
+        slot = ("e", u, v)
+        for val in edge_vals:
+            if val != cur:
+                out.append((slot, ("e", u, v, val)))
+    if node_labels:
+        for v in range(k):
+            cur = labels[v]
+            slot = ("n", v)
+            for nl in node_labels:
+                if nl != cur:
+                    out.append((slot, ("n", v, nl)))
+    return out
+
+
+def edit_neighbours(key, edge_vals=(0, 1), node_labels=None, undirected=False, canon_fn=None):
+    """Fixed-size 1-edit neighbours of canonical fragment key.
+
+    Includes all single edge edits (edge_vals, preserving weak connectivity) and,
+    if node_labels is provided, all single node-label substitutions.
+    """
+    labels, flat = key
+    k = len(labels)
+    canon = canon_fn or _make_canon_cache()
+    out = set()
+    for _, ed in _all_single_edits(labels, flat, k, edge_vals, node_labels, undirected):
+        q = _apply_edits(labels, flat, k, (ed,), undirected, canon)
+        if q is not None and q != key:
+            out.add(q)
+    return out
+
+
+def parallel_squares(key, edge_vals=(0, 1), node_labels=None, undirected=False, canon_fn=None):
+    """Local commuting graph-edit squares anchored at canonical fragment key.
+
+    Returns (sq2, flanks_by_b):
+      - sq2: deduplicated list of (b, c, d) with b = key^i, c = key^j, d = key^{i,j}
+        on distinct slots (allowing symmetry-equivalent b == c), requiring
+        d not in {key, b, c} and key not in {b, c}.
+      - flanks_by_b: dict b -> dict d -> set of distinct canonical c targets reachable
+        via orthogonal edits j (Orbit-Stabilizer conservation: each unique canonical
+        flank d is counted once while its split c-orbit sums).
+    """
+    labels, flat = key
+    k = len(labels)
+    canon = canon_fn or _make_canon_cache()
+    edits = _all_single_edits(labels, flat, k, edge_vals, node_labels, undirected)
+    single = []
+    for slot, ed in edits:
+        b = _apply_edits(labels, flat, k, (ed,), undirected, canon)
+        if b is not None and b != key:
+            single.append((slot, ed, b))
+    sq2_seen = set()
+    sq2 = []
+    flanks_by_b = {}
+    for ii, (si, ei, b) in enumerate(single):
+        for jj, (sj, ej, c) in enumerate(single):
+            if si == sj:
+                continue
+            d = _apply_edits(labels, flat, k, (ei, ej), undirected, canon)
+            if d is None or d == key or d == b or d == c:
+                continue
+            if jj > ii:
+                sq_key = (b, c, d) if b <= c else (c, b, d)
+                if sq_key not in sq2_seen:
+                    sq2_seen.add(sq_key)
+                    sq2.append(sq_key)
+            if c != b:
+                flanks_by_b.setdefault(b, {}).setdefault(d, set()).add(c)
+    return sq2, flanks_by_b
+
+
+def empirical_null_stats(obs_counts, null_counts, strata_cuts=_DEFAULT_STRATA_CUTS):
+    """Vectorised exact integer excess and stratified empirical-null max-statistics.
+
+    Parameters
+    ----------
+    obs_counts : dict[key, int]
+        Observed fragment counts (e.g. from count_fragments).
+    null_counts : Sequence[dict[key, int]]
+        Counts from D >= 1 exchangeable null graphs (counted with the same rules).
+    strata_cuts : tuple[int, ...]
+        Mean-count thresholds defining permutation-invariant pooled-total strata
+        T_k >= (D + 1) * c.
+
+    Returns
+    -------
+    dict with keys: keys, key_to_idx, n_null, obs, totals, excess_num, groups,
+    strata, maxima, sigma, phi_trim.
+    """
+    null_list = list(null_counts)
+    draws = len(null_list)
+    if draws < 1:
+        raise ValueError("null_counts must contain at least 1 null count dict")
+    n_rows = draws + 1
+    n_bins = len(strata_cuts) + 1
+
+    key_to_idx = {}
+    keys = []
+    ak_list = []
+    av_list = []
+    ar_list = []
+    for r, cnt in enumerate([obs_counts, *null_list]):
+        for k, v in cnt.items():
+            vi = int(v)
+            if vi <= 0:
+                continue
+            kid = key_to_idx.get(k)
+            if kid is None:
+                kid = len(keys)
+                key_to_idx[k] = kid
+                keys.append(k)
+            ak_list.append(kid)
+            av_list.append(vi)
+            ar_list.append(r)
+
+    m = len(keys)
+    if m == 0:
+        return dict(
+            keys=[],
+            key_to_idx={},
+            n_null=draws,
+            obs=np.empty(0, dtype=np.int64),
+            totals=np.empty(0, dtype=np.int64),
+            excess_num=np.empty(0, dtype=np.int64),
+            groups=np.empty(0, dtype=np.int8),
+            strata=0,
+            maxima=np.zeros((n_bins, n_rows), dtype=np.int64),
+            sigma=np.empty(0, dtype=np.float64),
+            phi_trim=np.empty(0, dtype=np.float64),
+        )
+
+    ak = np.asarray(ak_list, dtype=np.int64)
+    av = np.asarray(av_list, dtype=np.int64)
+    ar = np.asarray(ar_list, dtype=np.int32)
+    del ak_list, av_list, ar_list
+
+    totals = np.zeros(m, dtype=np.int64)
+    np.add.at(totals, ak, av)
+    sum_sq = np.zeros(m, dtype=np.float64)
+    np.add.at(sum_sq, ak, av.astype(np.float64) ** 2)
+    max_v = np.zeros(m, dtype=np.int64)
+    np.maximum.at(max_v, ak, av)
+
+    obs = np.zeros(m, dtype=np.int64)
+    obs_mask = ar == 0
+    if obs_mask.any():
+        obs[ak[obs_mask]] = av[obs_mask]
+    excess_num = obs * n_rows - totals  # exact D * obs - sum(nulls)
+
+    groups = np.zeros(m, dtype=np.int8)
+    for cut in strata_cuts:
+        groups += (totals >= int(cut) * n_rows).astype(np.int8)
+    strata = int(len(np.unique(groups)))
+
+    ent_z = av * n_rows - totals[ak]
+    maxima = np.zeros((n_bins, n_rows), dtype=np.int64)
+    np.maximum.at(maxima, (groups[ak], ar), ent_z)
+
+    # Exact pooled RMS of Z_{r, k} = (D + 1) * H_{r, k} - T_k across all D + 1 rows
+    var_z = np.maximum(0.0, float(n_rows) * sum_sq - totals.astype(np.float64) ** 2)
+    sigma = np.sqrt(var_z)
+
+    # Permutation-invariant leave-max-out dispersion estimate over the remaining D rows
+    t1 = (totals - max_v).astype(np.float64)
+    sq1 = sum_sq - max_v.astype(np.float64) ** 2
+    phi_trim = np.ones(m, dtype=np.float64)
+    if draws > 1:
+        pos = t1 > 0.0
+        mu1 = t1[pos] / draws
+        v1 = np.maximum(0.0, (sq1[pos] - (t1[pos] ** 2) / draws) / (draws - 1))
+        phi_trim[pos] = np.maximum(1.0, v1 / mu1)
+
+    return dict(
+        keys=keys,
+        key_to_idx=key_to_idx,
+        n_null=draws,
+        obs=obs,
+        totals=totals,
+        excess_num=excess_num,
+        groups=groups,
+        strata=strata,
+        maxima=maxima,
+        sigma=sigma,
+        phi_trim=phi_trim,
+    )
+
+
+def fixed_size_peaks(scores, nb_map):
+    """Positive local maxima of exact integer excess at fixed fragment size.
+
+    Handles equal-excess plateaus cleanly: a connected equal-excess plateau with
+    no strictly higher neighbour emits its canonical lexicographically smallest
+    representative; strict isolated maxima are returned directly.
+    Returns (peaks_set, plateau_members_set).
+    """
+    pos = {k: z for k, z in scores.items() if z > 0}
+    remaining = set(pos)
+    peaks = set()
+    plateau_members = set()
+    for root in sorted(pos):
+        if root not in remaining:
+            continue
+        remaining.remove(root)
+        comp = [root]
+        todo = [root]
+        higher = False
+        while todo:
+            u = todo.pop()
+            for y in nb_map[u]:
+                zy = pos.get(y, 0)
+                if zy > pos[root]:
+                    higher = True
+                elif zy == pos[root] and y in remaining:
+                    remaining.remove(y)
+                    comp.append(y)
+                    todo.append(y)
+        if not higher:
+            peaks.add(min(comp))
+            if len(comp) > 1:
+                plateau_members.update(comp)
+    return peaks, plateau_members
+
+
+def _sub_wild_key(labels, flat, k, v, canon):
+    wl = list(labels)
+    wl[v] = WILD
+    return canon(tuple(wl), flat, k)
+
+
+def _del_core_key(labels, flat, k, v, canon):
+    """Canonical (k-1)-node core after deleting node v, or None if disconnected."""
+    if k <= 1:
+        return None
+    rest = [u for u in range(k) if u != v]
+    k1 = k - 1
+    rflat = tuple(flat[i * k + j] for i in rest for j in rest)
+    if not _weakly_connected_flat(rflat, k1):
+        return None
+    rlab = tuple(labels[u] for u in rest)
+    return canon(rlab, rflat, k1)
+
+
+def _swap_flanks_for_peak(key_a, key_b, edge_vals, sub_group_labels, undirected, canon,
+                          pos_keys, node_edits):
+    """Core-commuting parallel flanks (d -> set(c)) for 1-node-swap uphill peak b of a.
+
+    For every shared connected (k-1)-core C = b - v == a - w and core isomorphism aligning
+    b - v to a - w, applies single-slot edits strictly inside the shared core C to obtain
+    parallel pairs (b -> d, a -> c), grouped by unique canonical d (Orbit-Stabilizer).
+    """
+    lab_a, flat_a = key_a
+    lab_b, flat_b = key_b
+    k = len(lab_a)
+    if k <= 2:
+        return {}
+    k1 = k - 1
+
+    # Map canonical core -> list of (v, rest_nodes, rlab, rflat) in b and a
+    cores_b = defaultdict(list)
+    for v in range(k):
+        rest = [u for u in range(k) if u != v]
+        rflat = tuple(flat_b[i * k + j] for i in rest for j in rest)
+        if not _weakly_connected_flat(rflat, k1):
+            continue
+        rlab = tuple(lab_b[u] for u in rest)
+        ck = canon(rlab, rflat, k1)
+        cores_b[ck].append((v, rest, rlab, rflat))
+
+    if not cores_b:
+        return {}
+
+    core_edge_slots = _edge_slots(k1, undirected)
+    d_map = {}
+    for w in range(k):
+        rest_a = [u for u in range(k) if u != w]
+        rflat_a = tuple(flat_a[i * k + j] for i in rest_a for j in rest_a)
+        if not _weakly_connected_flat(rflat_a, k1):
+            continue
+        rlab_a = tuple(lab_a[u] for u in rest_a)
+        ck = canon(rlab_a, rflat_a, k1)
+        if ck not in cores_b:
+            continue
+        _, orders_a = _canonical_orders_flat(rlab_a, rflat_a, k1)
+        for v, rest_b, rlab_b, rflat_b in cores_b[ck]:
+            _, orders_b = _canonical_orders_flat(rlab_b, rflat_b, k1, limit=1)
+            pb = orders_b[0]
+            ord_b = [rest_b[i] for i in pb] + [v]
+            b_lab = tuple(lab_b[i] for i in ord_b)
+            b_flat = tuple(flat_b[i * k + j] for i in ord_b for j in ord_b)
+
+            # Deduplicate aligned a representations (automorphisms fixing w's attachment)
+            aligned_a = []
+            seen_a = set()
+            for pa in orders_a:
+                ord_a = [rest_a[i] for i in pa] + [w]
+                a_lab = tuple(lab_a[i] for i in ord_a)
+                a_flat = tuple(flat_a[i * k + j] for i in ord_a for j in ord_a)
+                pair = (a_lab, a_flat)
+                if pair not in seen_a:
+                    seen_a.add(pair)
+                    aligned_a.append(pair)
+
+            # Enumerate core edits that map b_aligned -> d in pos_keys
+            core_edits = []
+            for u1, u2 in core_edge_slots:
+                cur = b_flat[u1 * k + u2]
+                for val in edge_vals:
+                    if val == cur:
+                        continue
+                    ed = ("e", u1, u2, val)
+                    d = _apply_edits(b_lab, b_flat, k, (ed,), undirected, canon)
+                    if d is not None and d in pos_keys and d != key_b and d != key_a:
+                        core_edits.append((ed, d))
+            if node_edits:
+                for u in range(k1):
+                    cur = b_lab[u]
+                    gk = _sub_wild_key(b_lab, b_flat, k, u, canon)
+                    for nl in sub_group_labels.get(gk, ()):
+                        if nl == cur:
+                            continue
+                        ed = ("n", u, nl)
+                        d = _apply_edits(b_lab, b_flat, k, (ed,), undirected, canon)
+                        if d is not None and d in pos_keys and d != key_b and d != key_a:
+                            core_edits.append((ed, d))
+
+            for ed, d in core_edits:
+                for a_lab, a_flat in aligned_a:
+                    c = _apply_edits(a_lab, a_flat, k, (ed,), undirected, canon)
+                    if c is not None and c != key_a and c != key_b and c != d:
+                        d_map.setdefault(d, set()).add(c)
+    return d_map
+
+
+def screen_motifs(
+    obs_counts,
+    null_counts,
+    alpha=0.05,
+    alpha_skirt=None,
+    min_count=1,
+    undirected=False,
+    neighbourhood="autoseed",
+    include_shoulders=True,
+    strata_cuts=_DEFAULT_STRATA_CUTS,
+    node_edits=None,
+    eval_all_threshold=2000,
+    prefilter_p=0.15,
+):
+    """Calibrated fixed-size peak and multiplicative parallel-slope shoulder screen.
+
+    Evaluates ALL observed positive-excess fragments (no candidate-count cap) using
+    exact integer background-corrected excess counts and stratified empirical-null
+    max-statistics.
+
+    Parameters
+    ----------
+    obs_counts : dict[key, int]
+        Observed counts at fixed fragment size k (from count_fragments or grow).
+    null_counts : Sequence[dict[key, int]]
+        Counts from D >= 1 exchangeable null graphs.
+    alpha : float
+        FWER significance level for stratified empirical-null p-values (default 0.05).
+    alpha_skirt : float or None
+        Bonferroni-adjusted quasi-Poisson 2x2 G-test significance level for skirt
+        residuals (default: same as alpha).
+    min_count : int
+        Minimum observed count for a motif to be included in ``selected`` (stats and
+        empirical-null maxima always use all counts to preserve exact exchangeability).
+    undirected : bool
+        If True, edge edits toggle undirected pairs (u, v) and (v, u) symmetrically.
+    neighbourhood : {"edit", "autoseed"}
+        "edit": 1-edit neighbourhood (single edge edit or single node-label substitution),
+        exact generalisation of the edge-edit hypercube.
+        "autoseed": union of 1-edit and 1-node-swap (Autoseed / Huddinge-1 neighbourhood),
+        also suppressing dangling-node shadows sharing a (k-1)-core and testing core-
+        commuting flanks across node swaps.
+    include_shoulders : bool
+        If True, evaluate non-peak positive-excess fragments with multiplicative
+        parallel-slope models; if False, report calibrated peaks only.
+    strata_cuts : tuple[int, ...]
+        Pooled-total strata cuts (mean count thresholds).
+    node_edits : bool or None
+        Include single node-label substitutions as commuting edits. Default (None): True
+        whenever more than one node label appears among positive-excess fragments.
+    eval_all_threshold : int
+        When the number of positive-excess fragments exceeds this threshold, candidates
+        with raw excess p > max(prefilter_p, alpha) are skipped (exact for significance
+        because residual <= excess).
+    prefilter_p : float
+        Raw p-value ceiling used only when len(pos_keys) > eval_all_threshold.
+
+    Returns
+    -------
+    dict with keys: "peaks", "shoulders", "selected", "stats".
+    """
+    if neighbourhood not in ("edit", "autoseed"):
+        raise ValueError('neighbourhood must be "edit" or "autoseed"')
+    if alpha_skirt is None:
+        alpha_skirt = alpha
+
+    stats = empirical_null_stats(obs_counts, null_counts, strata_cuts=strata_cuts)
+    draws = stats["n_null"]
+    key_to_idx = stats["key_to_idx"]
+    totals_arr = stats["totals"]
+    obs_arr = stats["obs"]
+    excess_arr = stats["excess_num"]
+    groups_arr = stats["groups"]
+    strata = stats["strata"]
+    maxima = stats["maxima"]
+    sigma_arr = stats["sigma"]
+    phi_arr = stats["phi_trim"]
+
+    scores = {}
+    for k, v in obs_counts.items():
+        if int(v) <= 0:
+            continue
+        i = key_to_idx.get(k)
+        if i is not None:
+            scores[k] = int(excess_arr[i])
+
+    pos_keys = {k for k, z in scores.items() if z > 0}
+    if not pos_keys:
+        return dict(peaks=[], shoulders=[], selected=[], stats=stats)
+
+    ks = {len(k[0]) for k in pos_keys}
+    if len(ks) != 1:
+        raise ValueError(f"screen_motifs expects fragments of a single size k; got {sorted(ks)}")
+    k_size = next(iter(ks))
+
+    # Edge and node label alphabets observed in positive-excess fragments
+    edge_vals = (0,) + tuple(sorted({int(e) for key in pos_keys for e in key[1] if e != 0}))
+    obs_node_labels = sorted({int(l) for key in pos_keys for l in key[0]})
+    if node_edits is None:
+        node_edits = len(obs_node_labels) > 1
+
+    canon = _make_canon_cache()
+    e_slots = _edge_slots(k_size, undirected)
+
+    # Exact wildcard index over pos_keys for O(k) node-label substitution discovery
+    sub_groups = defaultdict(list)
+    sub_group_labels = defaultdict(set)
+    if node_edits:
+        for key in pos_keys:
+            lab, flat = key
+            for v in range(k_size):
+                gk = _sub_wild_key(lab, flat, k_size, v, canon)
+                sub_groups[gk].append(key)
+                sub_group_labels[gk].add(lab[v])
+
+    # Exact (k-1)-core index over pos_keys for 1-node-swap neighbours when neighbourhood=="autoseed"
+    del_groups = defaultdict(list)
+    if neighbourhood == "autoseed":
+        for key in pos_keys:
+            lab, flat = key
+            for v in range(k_size):
+                ck = _del_core_key(lab, flat, k_size, v, canon)
+                if ck is not None:
+                    del_groups[ck].append(key)
+
+    # Build local 1-step neighbourhoods ONLY for positive-excess fragments
+    edit_nb_map = {}
+    nb_map = {}
+    for key in pos_keys:
+        lab, flat = key
+        enbs = set()
+        for u, v in e_slots:
+            cur = flat[u * k_size + v]
+            for val in edge_vals:
+                if val == cur:
+                    continue
+                q = _apply_edits(lab, flat, k_size, (("e", u, v, val),), undirected, canon)
+                if q is not None and q != key and q in pos_keys:
+                    enbs.add(q)
+        if node_edits:
+            for v in range(k_size):
+                gk = _sub_wild_key(lab, flat, k_size, v, canon)
+                for q in sub_groups[gk]:
+                    if q != key:
+                        enbs.add(q)
+        edit_nb_map[key] = enbs
+
+        if neighbourhood == "autoseed":
+            anbs = set(enbs)
+            for v in range(k_size):
+                ck = _del_core_key(lab, flat, k_size, v, canon)
+                if ck is not None:
+                    for q in del_groups[ck]:
+                        if q != key:
+                            anbs.add(q)
+            nb_map[key] = anbs
+        else:
+            nb_map[key] = enbs
+
+    peak_keys, plateau_members = fixed_size_peaks(scores, nb_map)
+
+    def z_of(k):
+        i = key_to_idx.get(k)
+        return float(excess_arr[i]) if i is not None else 0.0
+
+    def sigma_of(k):
+        i = key_to_idx.get(k)
+        return float(sigma_arr[i]) if i is not None else 0.0
+
+    def emp_p(stratum, score_num):
+        if score_num <= 0.0 or strata == 0:
+            return 1.0
+        return min(1.0, strata * float(np.mean(maxima[stratum] >= score_num)))
+
+    # Build calibrated peak records
+    peak_records = []
+    for key in sorted(peak_keys, key=lambda x: (-scores[x], x)):
+        ik = key_to_idx[key]
+        za = int(scores[key])
+        v = int(obs_arr[ik])
+        tk = int(totals_arr[ik])
+        mu = (tk - v) / draws
+        ea = za / draws
+        gk = int(groups_arr[ik])
+        p_emp = emp_p(gk, za)
+        peak_records.append(dict(
+            key=key,
+            kind="peak",
+            observed=v,
+            expected=mu,
+            excess=ea,
+            predicted_skirt=0.0,
+            residual=ea,
+            p=p_emp,
+            p_skirt=None,
+            min_g_adj=None,
+            skirt_pass=True,
+            phi_trim=float(phi_arr[ik]),
+            stratum=gk,
+            model_type="peak",
+            uphill_count=0,
+            significant=(p_emp <= alpha and v >= min_count),
+        ))
+
+    shoulder_records = []
+    if include_shoulders:
+        eval_all = len(pos_keys) <= eval_all_threshold
+        raw_cut = max(prefilter_p, alpha)
+        flank_p_cut = max(0.05, 1.0 / (draws + 1))
+        raw_records = []
+
+        # Cached Orbit-Stabilizer 2-edit skirt maps keyed by genuine uphill source d:
+        # d_2edit_cache[d] = {a: (pred, var_pred, n_terms, single_pair_or_None)}
+        d_2edit_cache = {}
+
+        def _is_genuine_flank_or_source(k_cand):
+            ic = key_to_idx.get(k_cand)
+            if ic is None:
+                return False
+            zc = float(excess_arr[ic])
+            return (zc > 0.0
+                    and zc > 4.0 * float(sigma_arr[ic])
+                    and float(np.mean(maxima[int(groups_arr[ic])] >= zc)) <= flank_p_cut)
+
+        def _get_2edit_from_d(d_key):
+            cached = d_2edit_cache.get(d_key)
+            if cached is not None:
+                return cached
+            d_lab, d_flat = d_key
+            zd = z_of(d_key)
+            ed_v = zd / draws
+            # Count exact Orbit-Stabilizer multiplicity m(d -> x) over ALL valid single-slot edits on d
+            mult = defaultdict(int)
+            pos_d_edits = []
+            for u, v in e_slots:
+                cur = d_flat[u * k_size + v]
+                slot = ("e", u, v)
+                for val in edge_vals:
+                    if val == cur:
+                        continue
+                    ed = ("e", u, v, val)
+                    x = _apply_edits(d_lab, d_flat, k_size, (ed,), undirected, canon)
+                    if x is not None and x != d_key:
+                        mult[x] += 1
+                        if x in pos_keys and z_of(x) < zd:
+                            pos_d_edits.append((slot, ed, x))
+            if node_edits:
+                for v in range(k_size):
+                    cur = d_lab[v]
+                    slot = ("n", v)
+                    gk_d = _sub_wild_key(d_lab, d_flat, k_size, v, canon)
+                    for nl in sub_group_labels.get(gk_d, ()):
+                        if nl == cur:
+                            continue
+                        ed = ("n", v, nl)
+                        x = _apply_edits(d_lab, d_flat, k_size, (ed,), undirected, canon)
+                        if x is not None and x != d_key:
+                            mult[x] += 1
+                            if x in pos_keys and z_of(x) < zd:
+                                pos_d_edits.append((slot, ed, x))
+            # Accumulate exact unordered slot-pair contributions to every 2-edit target a in pos_keys
+            # Deduplicate unordered slot pairs {si, sj} (for same slot pair, different values can't co-occur)
+            by_a = defaultdict(list)
+            for ii, (si, ei, b) in enumerate(pos_d_edits):
+                for jj in range(ii + 1, len(pos_d_edits)):
+                    sj, ej, c = pos_d_edits[jj]
+                    if si == sj:
+                        continue
+                    a_tgt = _apply_edits(d_lab, d_flat, k_size, (ei, ej), undirected, canon)
+                    if a_tgt is None or a_tgt == d_key or a_tgt == b or a_tgt == c or a_tgt not in pos_keys:
+                        continue
+                    by_a[a_tgt].append((b, c))
+            out_d = {}
+            for a_tgt, pairs in by_a.items():
+                pred = 0.0
+                grad = defaultdict(float)
+                for b, c in pairs:
+                    eb = z_of(b) / draws
+                    ec = z_of(c) / draws
+                    w = 1.0 / (mult[b] * mult[c] * ed_v)
+                    pred += w * eb * ec
+                    if b == c:
+                        grad[b] += 2.0 * w * eb
+                    else:
+                        grad[b] += w * ec
+                        grad[c] += w * eb
+                var_pred = (pred * pred) / ed_v
+                for x, gx in grad.items():
+                    var_pred += gx * gx * (z_of(x) / draws)
+                single_exact = None
+                if len(pairs) == 1:
+                    b0, c0 = pairs[0]
+                    if mult[b0] == 1 and mult[c0] == 1:
+                        single_exact = (z_of(b0) / draws, z_of(c0) / draws, ed_v)
+                out_d[a_tgt] = (pred, var_pred, len(pairs), single_exact)
+            d_2edit_cache[d_key] = out_d
+            return out_d
+
+        for key in sorted(pos_keys, key=lambda x: (-scores[x], x)):
+            if key in peak_keys or key in plateau_members:
+                continue
+            za = scores[key]
+            uphill_all = [q for q in nb_map[key] if scores.get(q, 0) >= za]
+            if not uphill_all:
+                continue
+            if any(scores.get(q, 0) == za for q in uphill_all):
+                continue
+            # Parallel-slope shoulders are defined along commuting edit directions
+            # (1-edit uphill neighbours OR 2-edit uphill squares with zd > za, such as
+            # a planted 2-edit motif rising above 1-edit skirts while beaten by a peak
+            # via node-swap). Fragments beaten *only* by a multi-edit node-swap with no
+            # 1-edit uphill neighbour and no 2-edit uphill square remain suppressed.
+            uphill_edit = [q for q in edit_nb_map[key] if scores.get(q, 0) > za]
+            ik = key_to_idx[key]
+            gk = int(groups_arr[ik])
+            if not eval_all and emp_p(gk, za) > raw_cut:
+                continue
+
+            lab, flat = key
+            ea = za / draws
+            ph = float(phi_arr[ik])
+            max_pred = 0.0
+            min_g_adj = float("inf")
+            has_model = False
+            model_type = "none"
+
+            # Collect active single-slot edits landing in pos_keys (exact for 2-edit squares
+            # and for 1-edit uphill peaks, avoiding O(L^2) work when node labels are many)
+            active_edits = []
+            for u, v in e_slots:
+                cur = flat[u * k_size + v]
+                slot = ("e", u, v)
+                for val in edge_vals:
+                    if val == cur:
+                        continue
+                    ed = ("e", u, v, val)
+                    b = _apply_edits(lab, flat, k_size, (ed,), undirected, canon)
+                    if b is not None and b != key and b in pos_keys:
+                        active_edits.append((slot, ed, b))
+            if node_edits:
+                for v in range(k_size):
+                    cur = lab[v]
+                    slot = ("n", v)
+                    gk_sub = _sub_wild_key(lab, flat, k_size, v, canon)
+                    for nl in sub_group_labels.get(gk_sub, ()):
+                        if nl == cur:
+                            continue
+                        ed = ("n", v, nl)
+                        b = _apply_edits(lab, flat, k_size, (ed,), undirected, canon)
+                        if b is not None and b != key and b in pos_keys:
+                            active_edits.append((slot, ed, b))
+
+            # 1) 2-edit uphill squares with Orbit-Stabilizer conservation:
+            # Find distinct genuine uphill sources d (d > max(b, c) > 0, d significant)
+            uphill_d_sources = set()
+            for ii, (si, ei, b) in enumerate(active_edits):
+                zb = z_of(b)
+                if zb <= 0.0:
+                    continue
+                for jj in range(ii + 1, len(active_edits)):
+                    sj, ej, c = active_edits[jj]
+                    if si == sj:
+                        continue
+                    zc = z_of(c)
+                    if zc <= 0.0:
+                        continue
+                    d = _apply_edits(lab, flat, k_size, (ei, ej), undirected, canon)
+                    if d is None or d == key or d == b or d == c or d not in pos_keys:
+                        continue
+                    zd = z_of(d)
+                    if zd > zb and zd > zc and _is_genuine_flank_or_source(d):
+                        uphill_d_sources.add(d)
+
+            if not uphill_edit and not any(z_of(d) > za for d in uphill_d_sources):
+                continue
+
+            for d in uphill_d_sources:
+                info = _get_2edit_from_d(d).get(key)
+                if info is None:
+                    continue
+                pred, var_pred, _, single_exact = info
+                if pred > max_pred:
+                    max_pred = pred
+                    model_type = "2edit"
+                if single_exact is not None:
+                    g_raw = g_stat_2x2(ea, single_exact[0], single_exact[1], single_exact[2])
+                else:
+                    g_raw = _g_stat_pred(ea, pred, var_pred)
+                g_adj = g_raw / ph
+                if g_adj < min_g_adj:
+                    min_g_adj = g_adj
+                has_model = True
+
+            # 2) 1-edit uphill peak flanks with Orbit-Stabilizer conservation + LOO guard
+            uphill_edit_peaks = set()
+            flanks_by_b = {}
+            for si, ei, b in active_edits:
+                if b not in peak_keys or scores.get(b, 0) <= za:
+                    continue
+                uphill_edit_peaks.add(b)
+                # Build post-edit (lab_b, flat_b) in the aligned coordinate frame of key
+                nlab_b = list(lab)
+                nflat_b = list(flat)
+                if ei[0] == "e":
+                    _, u, v, val = ei
+                    nflat_b[u * k_size + v] = val
+                    if undirected:
+                        nflat_b[v * k_size + u] = val
+                else:
+                    _, v, val = ei
+                    nlab_b[v] = val
+                nlab_b_t = tuple(nlab_b)
+                nflat_b_t = tuple(nflat_b)
+
+                # Orthogonal edge edits j (slot != si) mapping b -> d in pos_keys
+                for u, v in e_slots:
+                    sj = ("e", u, v)
+                    if sj == si:
+                        continue
+                    cur = flat[u * k_size + v]
+                    for val in edge_vals:
+                        if val == cur:
+                            continue
+                        ej = ("e", u, v, val)
+                        d = _apply_edits(nlab_b_t, nflat_b_t, k_size, (ej,), undirected, canon)
+                        if d is None or d not in pos_keys or d == key or d == b:
+                            continue
+                        c = _apply_edits(lab, flat, k_size, (ej,), undirected, canon)
+                        if c is None or c == key or c == b or c == d:
+                            continue
+                        flanks_by_b.setdefault(b, {}).setdefault(d, set()).add(c)
+
+                # Orthogonal node-label edits j (slot != si) mapping b -> d in pos_keys
+                if node_edits:
+                    for v in range(k_size):
+                        sj = ("n", v)
+                        if sj == si:
+                            continue
+                        cur = lab[v]
+                        gk_b = _sub_wild_key(nlab_b_t, nflat_b_t, k_size, v, canon)
+                        for nl in sub_group_labels.get(gk_b, ()):
+                            if nl == cur:
+                                continue
+                            ej = ("n", v, nl)
+                            d = _apply_edits(nlab_b_t, nflat_b_t, k_size, (ej,), undirected, canon)
+                            if d is None or d not in pos_keys or d == key or d == b:
+                                continue
+                            c = _apply_edits(lab, flat, k_size, (ej,), undirected, canon)
+                            if c is None or c == key or c == b or c == d:
+                                continue
+                            flanks_by_b.setdefault(b, {}).setdefault(d, set()).add(c)
+
+            def _eval_flank_map(b_peak, d_map, tag_pool, tag_loo):
+                nonlocal max_pred, min_g_adj, has_model, model_type
+                zb = z_of(b_peak)
+                eb = zb / draws
+                flank_list = []
+                for d, c_set in d_map.items():
+                    id_ = key_to_idx.get(d)
+                    if id_ is None:
+                        continue
+                    zd = float(excess_arr[id_])
+                    if (zd > 0.0 and zd < zb and zd > 4.0 * float(sigma_arr[id_])
+                            and float(np.mean(maxima[int(groups_arr[id_])] >= zd)) <= flank_p_cut):
+                        ed_j = zd / draws
+                        ec_j = sum(z_of(c) for c in c_set) / draws
+                        flank_list.append((ed_j, ec_j, d))
+                if not flank_list:
+                    return
+                sum_d = sum(x[0] for x in flank_list)
+                sum_c = max(0.0, sum(x[1] for x in flank_list))
+                pred = eb * (sum_c / sum_d)
+                if pred > max_pred:
+                    max_pred = pred
+                    model_type = tag_pool
+                g_adj = g_stat_2x2(ea, eb, sum_c, sum_d) / ph
+                if g_adj < min_g_adj:
+                    min_g_adj = g_adj
+                has_model = True
+                if len(flank_list) >= 3:
+                    flank_sorted = sorted(flank_list, key=lambda x: x[1] / x[0])
+                    trimmed = flank_sorted[1:]
+                    td = sum(x[0] for x in trimmed)
+                    tc = max(0.0, sum(x[1] for x in trimmed))
+                    pred_t = eb * (tc / td)
+                    if pred_t > max_pred:
+                        max_pred = pred_t
+                        model_type = tag_loo
+                    g_adj_t = g_stat_2x2(ea, eb, tc, td) / ph
+                    if g_adj_t < min_g_adj:
+                        min_g_adj = g_adj_t
+
+            for b_peak, d_map in flanks_by_b.items():
+                _eval_flank_map(b_peak, d_map, "1edit_pool", "1edit_loo")
+
+            # 3) For neighbourhood=="autoseed": core-commuting flanks for 1-node-swap uphill peaks
+            if neighbourhood == "autoseed":
+                for b_peak in uphill_all:
+                    if b_peak not in peak_keys or b_peak in uphill_edit_peaks:
+                        continue
+                    d_map = _swap_flanks_for_peak(
+                        key, b_peak, edge_vals, sub_group_labels, undirected, canon,
+                        pos_keys, node_edits,
+                    )
+                    if d_map:
+                        _eval_flank_map(b_peak, d_map, "swap_pool", "swap_loo")
+
+            res = max(0.0, ea - max_pred)
+            v = int(obs_arr[ik])
+            tk = int(totals_arr[ik])
+            mu = (tk - v) / draws
+            raw_records.append(dict(
+                key=key,
+                kind="shoulder",
+                observed=v,
+                expected=mu,
+                excess=ea,
+                predicted_skirt=max_pred,
+                residual=res,
+                has_model=has_model,
+                min_g_adj=min_g_adj if has_model else None,
+                p_skirt=p_from_g(min_g_adj) if has_model else None,
+                phi_trim=ph,
+                stratum=gk,
+                model_type=model_type,
+                uphill_count=len(uphill_all),
+            ))
+
+        n_skirt_model = max(1, sum(1 for r in raw_records if r["has_model"]))
+        g_cutoff = alpha_skirt / n_skirt_model
+        for rec in raw_records:
+            hm = rec.pop("has_model")
+            skirt_pass = (not hm) or (rec["p_skirt"] <= g_cutoff)
+            if rec["residual"] > 0.0 and skirt_pass:
+                p_emp = emp_p(rec["stratum"], rec["residual"] * draws)
+            else:
+                p_emp = 1.0
+            rec["skirt_pass"] = skirt_pass
+            rec["p"] = p_emp
+            rec["significant"] = (p_emp <= alpha and rec["observed"] >= min_count and skirt_pass)
+            shoulder_records.append(rec)
+
+    selected = sorted(
+        [r for r in peak_records if r["significant"]] + [r for r in shoulder_records if r["significant"]],
+        key=lambda r: (-r["residual"], -r["excess"], r["key"]),
+    )
+    return dict(peaks=peak_records, shoulders=shoulder_records, selected=selected, stats=stats)

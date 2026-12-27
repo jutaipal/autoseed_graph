@@ -460,7 +460,8 @@ def _score(o, e, pseudo, score, z_min):
 
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0,
-         score="ratio", z_min=None, support="sets"):
+         score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
+         undirected=False, neighbourhood="autoseed", return_details=False):
     """Autoseed-style growth of enriched fragments.
 
     Level k0: all connected k0-node fragments are enumerated. At each level, score =
@@ -470,28 +471,52 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
     Level k+1 = all fragments containing a seed occurrence (counts are exact, since
     every occurrence of such a fragment contains a seed occurrence), in data and nulls.
     Note: at k > k0 local maxima are taken among these candidates only (greedy).
-    Returns ({k: [(key, score, obs, expected), ...]}, label_list).
+
+    With shoulders=True, replaces ratio/z_min local-maximum selection with calibrated
+    exact-excess local maxima plus multiplicative parallel-slope shoulder detection
+    (autoseed_graph.shoulders.screen_motifs) at significance level alpha, without
+    subtracting previously found motifs and with no candidate-count cap; reported score
+    is the excess residual (excess for peaks, excess - predicted_skirt for shoulders).
+    Returns ({k: [(key, score, obs, expected), ...]}, label_list), or
+    (res, label_list, details) when return_details=True.
     """
     label_list = sorted({G.nodes[u][label] for u in G.nodes}, key=str)
     data = [_prep(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     occ = [_enumerate(d, k0) for d in data]
     n_null = len(null_graphs)
     res = {}
+    details = {}
+    if shoulders:
+        from .shoulders import screen_motifs
     for k in range(k0, k_max + 1):
         cnt = (lambda o, d: _support(o, d)) if support == "mni" else (lambda o, d: {key: len(s) for key, s in o.items()})
         obs = cnt(occ[0], data[0])
-        exp = Counter()
-        for o, d in zip(occ[1:], data[1:]):
-            exp.update(cnt(o, d))
-        sc = {key: _score(c, exp.get(key, 0) / n_null, pseudo, score, z_min)
-              for key, c in obs.items() if c >= min_count}
-        sc = {key: v for key, v in sc.items() if v is not None}
-        maxima = local_maxima(sc)
-        res[k] = [(key, s, obs[key], exp.get(key, 0) / n_null) for key, s in maxima]
-        if k == k_max or not maxima:
-            break
-        seeds = {key for key, _ in maxima}
+        if shoulders:
+            null_cnts = [cnt(o, d) for o, d in zip(occ[1:], data[1:])]
+            scr = screen_motifs(
+                obs, null_cnts, alpha=alpha, min_count=min_count,
+                undirected=undirected, neighbourhood=neighbourhood,
+            )
+            details[k] = scr
+            res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
+            if k == k_max or not scr["selected"]:
+                break
+            seeds = {r["key"] for r in scr["selected"]}
+        else:
+            exp = Counter()
+            for o, d in zip(occ[1:], data[1:]):
+                exp.update(cnt(o, d))
+            sc = {key: _score(c, exp.get(key, 0) / n_null, pseudo, score, z_min)
+                  for key, c in obs.items() if c >= min_count}
+            sc = {key: v for key, v in sc.items() if v is not None}
+            maxima = local_maxima(sc)
+            res[k] = [(key, s, obs[key], exp.get(key, 0) / n_null) for key, s in maxima]
+            if k == k_max or not maxima:
+                break
+            seeds = {key for key, _ in maxima}
         occ = [_extend(d, {key: o[key] for key in seeds if key in o}) for d, o in zip(data, occ)]
+    if return_details:
+        return res, label_list, details
     return res, label_list
 
 

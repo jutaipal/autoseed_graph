@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py", "check_families.py", "check_localmax.py"]  # need the C core
 
 
-@pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py"] + FAST)
+@pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py", "check_shoulders.py"] + FAST)
 def test_check_script(script, monkeypatch):
     if script in FAST and autoseed_graph.fastmotifs is None:
         pytest.skip("C core not built")
@@ -40,9 +40,10 @@ def test_input_validation():
 
 def test_public_api():
     for name in ("count_fragments", "local_maxima", "grow", "randomized", "randomized_reciprocal",
-                 "permuted_labels", "fragment_arrays", "canonical"):
+                 "permuted_labels", "fragment_arrays", "canonical", "screen_motifs",
+                 "empirical_null_stats", "edit_neighbours", "parallel_squares"):
         assert callable(getattr(autoseed_graph, name))
-    assert autoseed_graph.__version__ == "0.1.3"
+    assert autoseed_graph.__version__ == "0.1.4"
 
 
 def _planted_csv(tmp_path, undirected):
@@ -80,3 +81,38 @@ def test_mine_graph_script(tmp_path, undirected):
     assert top.observed == 20 and top.motif.startswith("A=X B=Y C=Z"), top.motif
     want = ["A-[p]-B", "A-[p]-C", "B-[q]-C"] if undirected else ["A-[p]->B", "A-[p]->C", "B-[q]->C"]
     assert all(w in top.motif for w in want), top.motif
+
+
+def test_mine_graph_shoulders(tmp_path):
+    if autoseed_graph.fastmotifs is None:
+        pytest.skip("C core not built")
+    pd = pytest.importorskip("pandas")
+    import numpy as np
+    import subprocess, sys
+    rng = np.random.default_rng(7)
+    ids = [f"n{i}" for i in range(400)]
+    lab = {ids[i]: ("TF" if i < 120 else "gene") for i in range(400)}
+    rows, seen = [], set()
+    def add(a, b, s):
+        if a != b and (a, b) not in seen:
+            seen.add((a, b)); rows.append((a, b, s))
+    for _ in range(1200):
+        a, b = rng.choice(ids, 2, replace=False); add(a, b, str(rng.choice(["+", "-"])))
+    tfs = ids[:120]; genes = ids[120:]
+    for i in range(50):
+        a, b, c = tfs[i], tfs[(i + 1) % 60], genes[i]
+        add(a, b, "+"); add(a, c, "+"); add(b, c, "+")
+    for i in range(14):
+        a, b, c = tfs[60 + i], tfs[60 + ((i + 1) % 30)], genes[60 + i]
+        add(a, b, "+"); add(a, c, "+"); add(b, c, "-")
+    pd.DataFrame({"id": ids, "label": [lab[u] for u in ids]}).to_csv(tmp_path / "n.csv", index=False)
+    pd.DataFrame(rows, columns=["source", "target", "sign"]).to_csv(tmp_path / "e.csv", index=False)
+    script = os.path.join(HERE, "..", "examples", "mine_graph.py")
+    cmd = [sys.executable, script, "--nodes", str(tmp_path / "n.csv"), "--edges", str(tmp_path / "e.csv"),
+           "--edge-label", "sign", "--group-labels", "--k-max", "3", "--n-null", "199",
+           "--support", "mni", "--min-count", "5", "--shoulders", "--alpha", "0.05",
+           "--out", str(tmp_path / "o.csv")]
+    subprocess.run(cmd, check=True, capture_output=True)
+    df = pd.read_csv(tmp_path / "o.csv")
+    assert set(df["kind"]) >= {"peak", "shoulder"}, df
+    assert len(df) == 2, df

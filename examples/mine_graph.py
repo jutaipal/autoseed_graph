@@ -47,6 +47,14 @@ p.add_argument("--collapse-twins", action="store_true",
                     "operon); motifs and families are then counted on the collapsed graph")
 p.add_argument("--group-labels", action="store_true",
                help="nulls also keep type-to-type wiring: swaps only within (source label, target label, edge label)")
+p.add_argument("--shoulders", action="store_true",
+               help="use calibrated exact-excess local maxima + multiplicative parallel-slope shoulder "
+                    "detection (detects rare neighbours of abundant motifs without freezing them; "
+                    "recommend --n-null >= 99)")
+p.add_argument("--alpha", type=float, default=0.05,
+               help="FWER significance level for --shoulders (default: 0.05)")
+p.add_argument("--neighbourhood", choices=["autoseed", "edit"], default="autoseed",
+               help="local-maximum neighbourhood for --shoulders (default: autoseed)")
 a = p.parse_args()
 
 fm = ag.fastmotifs or ag.graph_motifs
@@ -126,15 +134,38 @@ for rnd in range(1, a.rounds + 1):
     kw = dict(edge_label="e", min_count=a.min_count, score=a.score, z_min=a.z_min, support=a.support)
     if fm is ag.fastmotifs:
         kw["threads"] = a.threads
-    res, labels = fm.grow(G, nulls, a.k0, a.k_max, **kw)
-    print(f"round {rnd}: nulls {t1 - t:.0f}s, grow {time.time() - t1:.0f}s; "
-          + ", ".join(f"k={k}: {len(v)} maxima" for k, v in res.items()), flush=True)
-    for k, lst in res.items():
-        for key, s_, o, x in lst:
-            found.append(key)
-            rows.append(dict(round=rnd, k=k, score=round(s_, 3), observed=o, expected=round(x, 2),
-                             ratio=round((o + 1) / (x + 1), 2), z=round((o - x) / np.sqrt(x + 1), 1),
-                             motif=describe(key, labels)))
+    if a.shoulders:
+        kw.update(shoulders=True, alpha=a.alpha, undirected=a.undirected,
+                  neighbourhood=a.neighbourhood, return_details=True)
+        res, labels, details = fm.grow(G, nulls, a.k0, a.k_max, **kw)
+        print(f"round {rnd}: nulls {t1 - t:.0f}s, grow {time.time() - t1:.0f}s; "
+              + ", ".join(
+                  f"k={k}: {sum(1 for r in details[k]['selected'] if r['kind']=='peak')} peaks + "
+                  f"{sum(1 for r in details[k]['selected'] if r['kind']=='shoulder')} shoulders"
+                  for k in res),
+              flush=True)
+        for k, det in details.items():
+            for r in det["selected"]:
+                key, o, x = r["key"], r["observed"], r["expected"]
+                found.append(key)
+                rows.append(dict(
+                    round=rnd, k=k, kind=r["kind"], score=round(r["residual"], 3),
+                    observed=o, expected=round(x, 2), excess=round(r["excess"], 2),
+                    predicted_skirt=round(r["predicted_skirt"], 2), residual=round(r["residual"], 2),
+                    p=round(r["p"], 4), phi_trim=round(r["phi_trim"], 2), model_type=r["model_type"],
+                    ratio=round((o + 1) / (x + 1), 2), z=round((o - x) / np.sqrt(x + 1), 1),
+                    motif=describe(key, labels),
+                ))
+    else:
+        res, labels = fm.grow(G, nulls, a.k0, a.k_max, **kw)
+        print(f"round {rnd}: nulls {t1 - t:.0f}s, grow {time.time() - t1:.0f}s; "
+              + ", ".join(f"k={k}: {len(v)} maxima" for k, v in res.items()), flush=True)
+        for k, lst in res.items():
+            for key, s_, o, x in lst:
+                found.append(key)
+                rows.append(dict(round=rnd, k=k, score=round(s_, 3), observed=o, expected=round(x, 2),
+                                 ratio=round((o + 1) / (x + 1), 2), z=round((o - x) / np.sqrt(x + 1), 1),
+                                 motif=describe(key, labels)))
     pd.DataFrame(rows).to_csv(a.out, index=False)
     if rnd < a.rounds:
         new = [key for key, *_ in res.get(a.k0, [])]

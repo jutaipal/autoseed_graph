@@ -351,32 +351,63 @@ def count_fragments(G, k, label="label", edge_label=None, threads=0, min_count=1
 
 
 def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5, pseudo=1.0, threads=0,
-         n_parts=1, score="ratio", z_min=None, support="sets"):
-    """Same as graph_motifs.grow (identical results). Data fragments below min_count and
-    null fragments absent from the data are never transferred to Python. Extensions are counted in C
-    without being stored; only occurrences of the current seeds are kept (memory-bounded)."""
+         n_parts=1, score="ratio", z_min=None, support="sets", shoulders=False, alpha=0.05,
+         undirected=False, neighbourhood="autoseed", return_details=False):
+    """Same as graph_motifs.grow (identical results). With shoulders=False (default), data
+    fragments below min_count and null fragments absent from the data are never transferred to
+    Python. With shoulders=True, all fragments in data and nulls are counted symmetrically so
+    stratified empirical-null max-statistics remain exactly exchangeable. Extensions are counted
+    in C without being stored; only occurrences of the current seeds are kept (memory-bounded)."""
     _check_k(k0); _check_k(k_max)
     label_list = _label_list(G, label)
     gs = [_Graph(H, label, edge_label, label_list) for H in [G] + list(null_graphs)]
     n_null = len(null_graphs)
-    obs = _count(gs[0], k0, None, min_count, threads, n_parts, support)
-    counts = [obs] + [_count(g, k0, list(obs), 1, threads, 1, support) for g in gs[1:]]
+    if shoulders:
+        from .shoulders import screen_motifs
+        counts = [_count(g, k0, None, 1, threads, n_parts, support) for g in gs]
+    else:
+        obs = _count(gs[0], k0, None, min_count, threads, n_parts, support)
+        counts = [obs] + [_count(g, k0, list(obs), 1, threads, 1, support) for g in gs[1:]]
     prev = None
     res = {}
+    details = {}
     for k in range(k0, k_max + 1):
         obs = counts[0]
-        exp = Counter()
-        for cn in counts[1:]:
-            exp.update(cn)
-        dec = {b: _decode(b, k) for b, c in obs.items() if c >= min_count}
-        sc = {dec[b]: _score(obs[b], exp.get(b, 0) / n_null, pseudo, score, z_min) for b in dec}
-        sc = {key: v for key, v in sc.items() if v is not None}
-        maxima = local_maxima(sc)
-        enc = {v: b for b, v in dec.items()}
-        res[k] = [(key, s, obs[enc[key]], exp.get(enc[key], 0) / n_null) for key, s in maxima]
-        if k == k_max or not maxima:
-            break
-        seeds = [enc[key] for key, _ in maxima]
+        if shoulders:
+            dec_cache = {}
+            def _dec_dict(raw):
+                out = {}
+                for b, c in raw.items():
+                    dk = dec_cache.get(b)
+                    if dk is None:
+                        dk = _decode(b, k)
+                        dec_cache[b] = dk
+                    out[dk] = c
+                return out
+            dec_obs = _dec_dict(obs)
+            dec_nulls = [_dec_dict(cn) for cn in counts[1:]]
+            scr = screen_motifs(
+                dec_obs, dec_nulls, alpha=alpha, min_count=min_count,
+                undirected=undirected, neighbourhood=neighbourhood,
+            )
+            details[k] = scr
+            res[k] = [(r["key"], r["residual"], r["observed"], r["expected"]) for r in scr["selected"]]
+            if k == k_max or not scr["selected"]:
+                break
+            seeds = [_key_bytes(r["key"]) for r in scr["selected"]]
+        else:
+            exp = Counter()
+            for cn in counts[1:]:
+                exp.update(cn)
+            dec = {b: _decode(b, k) for b, c in obs.items() if c >= min_count}
+            sc = {dec[b]: _score(obs[b], exp.get(b, 0) / n_null, pseudo, score, z_min) for b in dec}
+            sc = {key: v for key, v in sc.items() if v is not None}
+            maxima = local_maxima(sc)
+            enc = {v: b for b, v in dec.items()}
+            res[k] = [(key, s, obs[enc[key]], exp.get(enc[key], 0) / n_null) for key, s in maxima]
+            if k == k_max or not maxima:
+                break
+            seeds = [enc[key] for key, _ in maxima]
         kl = 2 * k + k * k
         sk, ns = _sorted_keys(seeds, kl)
         if prev is None:  # level k0: occurrences of the seeds by enumeration
@@ -386,11 +417,17 @@ def grow(G, null_graphs, k0, k_max, label="label", edge_label=None, min_count=5,
             seed_rows = [_ext(_L.extend_collect, g, r, p_k, p_sk, p_ns, sk, ns, threads=threads)
                          for g, r in zip(gs, p_rows)]
         # (k+1)-node extensions, counted without storing them
-        c0 = _ext(_L.extend_count, gs[0], seed_rows[0], k, sk, ns, None, 0, min_count, threads, support)
-        al = list(c0)
-        counts = [c0] + [(_ext(_L.extend_count, g, r, k, sk, ns, *_sorted_keys(al, 2 * (k + 1) + (k + 1) ** 2), 1, threads, support)
-                          if al else {}) for g, r in zip(gs[1:], seed_rows[1:])]
+        if shoulders:
+            counts = [_ext(_L.extend_count, g, r, k, sk, ns, None, 0, 1, threads, support)
+                      for g, r in zip(gs, seed_rows)]
+        else:
+            c0 = _ext(_L.extend_count, gs[0], seed_rows[0], k, sk, ns, None, 0, min_count, threads, support)
+            al = list(c0)
+            counts = [c0] + [(_ext(_L.extend_count, g, r, k, sk, ns, *_sorted_keys(al, 2 * (k + 1) + (k + 1) ** 2), 1, threads, support)
+                              if al else {}) for g, r in zip(gs[1:], seed_rows[1:])]
         prev = (seed_rows, k, sk, ns)
+    if return_details:
+        return res, label_list, details
     return res, label_list
 
 
