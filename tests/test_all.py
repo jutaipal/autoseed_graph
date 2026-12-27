@@ -36,6 +36,10 @@ def test_input_validation():
     G.edges[0, 1]["sign"] = 0
     with pytest.raises(ValueError):
         fm.count_fragments(G, 2, edge_label="sign")
+    with pytest.raises(ValueError):
+        autoseed_graph.grow_pwm(G, ((0, 0), (0, 1, 0, 0)), min_att_deg=0)
+    with pytest.raises(ValueError):
+        autoseed_graph.grow_pwm(G, ((5, 0), (0, 1, 0, 0)))
 
 
 def test_public_api():

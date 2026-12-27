@@ -173,7 +173,7 @@ def _count_attachment_candidates(instances, out_adj, in_adj, lab_codes, k,
     Returns (mni_dict, exact_hits) where mni_dict maps sig -> int MNI support.
     """
     use_any_fuzzy = bool(fuzzy_mismatches) and (fuzzy_mismatches > 0)
-    raw_min_deg = 2 if use_any_fuzzy else max(2, int(min_att_deg))
+    raw_min_deg = max(2, min(2, int(min_att_deg))) if use_any_fuzzy else max(1, int(min_att_deg))
     exact_hits = defaultdict(list)
 
     for ai, tup in enumerate(instances):
@@ -453,6 +453,9 @@ def grow_pwm(
         floor(fuzzy_mismatches * deg0) (always >= 1 and requiring >= 2 matched edges).
     fuzzy_min_deg : int
         Minimum consensus attachment degree to enable fuzzy matching (default 3).
+    min_edge_conservation : float
+        Minimum fraction (in [0, 1], default 0.5) of matched instances that must contain each
+        consensus edge bit, enforced symmetrically in both G_0 and null graphs.
     collapse_twins : bool
         If True, structural twins (parallel or clique) of an existing role are logged as
         role multiplicities rather than consuming a new role slot.
@@ -462,6 +465,15 @@ def grow_pwm(
     dict with keys: k0, k_final, role_labels, role_label_names, consensus_adj, pwm_edge_prob,
     twin_roles, steps, instances (as original node IDs), mni_final, n_neurons_final, label_list.
     """
+    if int(min_att_deg) < 1:
+        raise ValueError(f"min_att_deg must be >= 1, got {min_att_deg!r}")
+    if int(n_null) < 1:
+        raise ValueError(f"n_null must be >= 1, got {n_null!r}")
+    if fuzzy_mismatches < 0:
+        raise ValueError(f"fuzzy_mismatches must be >= 0, got {fuzzy_mismatches!r}")
+    if not (0.0 <= float(min_edge_conservation) <= 1.0):
+        raise ValueError(f"min_edge_conservation must be in [0, 1], got {min_edge_conservation!r}")
+
     nodes = list(G.nodes)
     n = len(nodes)
     node_to_idx = {u: i for i, u in enumerate(nodes)}
@@ -470,8 +482,13 @@ def grow_pwm(
     code = {l: i for i, l in enumerate(label_list)}
     lab_codes = [code[G.nodes[u][label]] for u in nodes]
 
-    out_s0, in_s0 = _prep_full_adj(G, node_to_idx, n)
     k0 = len(seed_key[0])
+    if k0 < 1 or len(seed_key[1]) != k0 * k0:
+        raise ValueError("seed_key must be (label_codes_tuple, flat_k_by_k_adj_tuple)")
+    if any(int(c) < 0 or int(c) >= len(label_list) for c in seed_key[0]):
+        raise ValueError(f"seed_key contains label code outside 0..{len(label_list) - 1}")
+
+    out_s0, in_s0 = _prep_full_adj(G, node_to_idx, n)
     instances = _seed_ordered_instances(
         G, seed_key, label, label_list, node_to_idx,
         max_vertex_sets=max_vertex_sets, max_aut=max_aut,
@@ -594,6 +611,9 @@ def grow_pwm(
             break
 
         k_next = k + 1
+        role_mni = min(len({tup[j] for tup in new_instances}) for j in range(k_next))
+        if role_mni < min_count:
+            break
         new_adj = np.zeros((k_next, k_next), dtype=np.int8)
         new_adj[:k, :k] = consensus_adj
         wlab, om, im = sig_win
@@ -607,7 +627,6 @@ def grow_pwm(
         instances = new_instances
         k = k_next
 
-        role_mni = min(len({tup[j] for tup in instances}) for j in range(k))
         pwm_p = _compute_pwm_matrix(instances, out_s0, k)
         cons_edges = [(i, j) for i in range(k) for j in range(k) if consensus_adj[i, j]]
         mean_cons_p = float(np.mean([pwm_p[i, j] for i, j in cons_edges])) if cons_edges else 1.0
