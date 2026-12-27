@@ -5,15 +5,16 @@ Autoseed, Toivonen et al. 2020) and motifscan (feature-keeping nulls, excess sco
 generalised from sequences to d-dimensional grids (kmer_nd) and labelled directed
 graphs (graph_motifs; C/OpenMP core in fastmotifs).
 """
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
-from . import kmer_nd, graph_motifs, shoulders
+from . import kmer_nd, graph_motifs, shoulders, pwm_grow
 from .graph_motifs import (canonical, count_fragments, local_maxima, grow, randomized,
                            randomized_reciprocal, randomized_undirected, permuted_labels,
                            fragment_arrays, collapse_twins)
 from .shoulders import (screen_motifs, empirical_null_stats, StreamingNullStats,
                         edit_neighbours, parallel_squares, graph_pwm, graph_pwms,
                         core_extensions, graph_attachment_rates, motif_families)
+from .pwm_grow import grow_pwm
 
 try:  # C/OpenMP core, built at install time (setup.py); optional
     from . import fastmotifs

@@ -43,16 +43,21 @@ Around this core:
   flank guard, and quasi-Poisson overdispersion scaling $\hat{\phi}_{\text{trim}}$). For example,
   on a signed regulatory graph with both a dominant coherent feed-forward loop and a rarer
   1-sign-edit incoherent feed-forward loop, `shoulders=True` recovers both in a single pass.
-- **Graph-PWMs, vertical shard & motif families** (`graph_pwm`, `graph_pwms`, `core_extensions`,
-  `vertical_shard=True`, `motif_families`): builds AutoSeed-style probabilistic graph motifs
-  (per-node label and per-edge state probabilities with Orbit-Stabilizer multiplicity correction
-  and Shannon IC) from each seed's 1-edit neighbourhood while excluding other selected peaks and
-  shoulders; `vertical_shard=True` in `grow(..., shoulders=True)` generalises `motifscan`'s
-  parent-anchored shard rule to graphs, suppressing passive dangling-node carry-over from smaller
-  selected motifs via parent-conditional excess $S_{\text{vert}}(M) = \min_P (C_0(M) - \hat{f}_0 C_0(P))$
-  and Bonferroni-calibrated binomial-thinning significance; `motif_families` groups overlapping
-  induced views of one physical module by neuron-set overlap; `core_extensions` locally extends a
-  single seed with `added_degree` / `is_dangling_leaf` diagnostics (`min_added_degree=2`).
+- **Graph-PWMs, vertical shard, fuzzy `grow_pwm` & motif families** (`graph_pwm`, `graph_pwms`,
+  `grow_pwm`, `core_extensions`, `vertical_shard=True`, `motif_families`): builds AutoSeed-style
+  probabilistic graph motifs (per-node label and per-edge state probabilities with Orbit-Stabilizer
+  multiplicity correction and Shannon IC) from each seed's 1-edit neighbourhood while excluding
+  other selected peaks and shoulders; `vertical_shard=True` in `grow(..., shoulders=True)`
+  generalises `motifscan`'s parent-anchored shard rule to graphs, suppressing passive dangling-node
+  carry-over from smaller selected motifs via parent-conditional excess
+  $S_{\text{vert}}(M) = \min_P (C_0(M) - \hat{f}_0 C_0(P))$ and Bonferroni-calibrated
+  binomial-thinning significance; `grow_pwm` breaks past the $k(k-1)$ exact-isomorphism
+  fragmentation wall to discover large ($k = 7\text{–}25+$) asymmetric circuits by freezing the
+  current instances' internal edges during exchangeable reciprocal-dyad null rewiring, pooling
+  fuzzy $m$-mismatch attachments (requiring $\ge 2$ matched consensus edges) with stratified FWER
+  calibration, and collapsing redundant parallel and clique twins; `motif_families` groups
+  overlapping induced views of one physical module by neuron-set overlap; `core_extensions` locally
+  extends a single seed with `added_degree` / `is_dangling_leaf` diagnostics (`min_added_degree=2`).
 - **Repeated-unit families** (`twin_families`): many motifs come in variable sizes: two TFs sharing
   n targets (bi-fan), a feed-forward loop with n shared outputs, n TFs co-regulating the same genes.
   For a motif and one of its roles whose nodes are structural twins (same label, same edges to the

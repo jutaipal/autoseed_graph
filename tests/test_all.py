@@ -9,7 +9,7 @@ import pytest
 import autoseed_graph
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py", "check_families.py", "check_localmax.py", "check_independent.py"]  # need the C core
+FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py", "check_families.py", "check_localmax.py", "check_independent.py", "check_pwm_grow.py"]  # need the C core
 
 
 @pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py", "check_shoulders.py"] + FAST)
@@ -43,9 +43,9 @@ def test_public_api():
                  "permuted_labels", "fragment_arrays", "canonical", "screen_motifs",
                  "empirical_null_stats", "StreamingNullStats", "edit_neighbours",
                  "parallel_squares", "graph_pwm", "graph_pwms", "core_extensions",
-                 "graph_attachment_rates", "motif_families"):
+                 "graph_attachment_rates", "motif_families", "grow_pwm"):
         assert callable(getattr(autoseed_graph, name))
-    assert autoseed_graph.__version__ == "0.1.6"
+    assert autoseed_graph.__version__ == "0.1.7"
 
 
 def _planted_csv(tmp_path, undirected):
