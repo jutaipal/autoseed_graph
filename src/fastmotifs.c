@@ -120,7 +120,7 @@ static void raw_key(const graph_t *g, const int32_t *U, int k, uint8_t *key) { r
  * Exact replica of graph_motifs.canonical (Python): colour refinement with the same
  * signature order as Python tuple comparison, then min over orders permuting only within
  * equal-colour cells (cells in colour order); key compared as (labels, adjacency). */
-typedef struct { int col; int nout, nin; int out[2 * KMAX], in[2 * KMAX]; } sig_t;
+typedef struct { int col; int nout, nin; int out[2 * KMAX], in[2 * KMAX]; } node_sig_t;
 
 static int cmp_pairs(const int *a, int na, const int *b, int nb) {   /* tuple-of-pairs order */
     int n = na < nb ? na : nb;
@@ -131,7 +131,7 @@ static int cmp_pairs(const int *a, int na, const int *b, int nb) {   /* tuple-of
     return na == nb ? 0 : (na < nb ? -1 : 1);
 }
 
-static int cmp_sig(const sig_t *a, const sig_t *b) {
+static int cmp_sig(const node_sig_t *a, const node_sig_t *b) {
     if (a->col != b->col) return a->col < b->col ? -1 : 1;
     int c = cmp_pairs(a->out, a->nout, b->out, b->nout);
     if (c) return c;
@@ -261,7 +261,7 @@ static void perm_rec(perm_t *s, int pos) {
 static void canon(int k, const uint16_t *labels, const int8_t *A, uint8_t *out, int *orb) {
     int col[KMAX], nw[KMAX];
     for (int i = 0; i < k; i++) { int r = 0; for (int j = 0; j < k; j++) if (labels[j] < labels[i]) { int dup = 0; for (int q = 0; q < j; q++) if (labels[q] == labels[j]) { dup = 1; break; } r += !dup; } col[i] = r; }
-    sig_t sg[KMAX];
+    node_sig_t sg[KMAX];
     while (1) {
         for (int i = 0; i < k; i++) {
             sg[i].col = col[i]; sg[i].nout = sg[i].nin = 0;
