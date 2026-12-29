@@ -71,6 +71,21 @@ Instead of static rules, the diffusion model runs **Adversarial Self-Extraction 
 
 ---
 
+## Head-to-Head Speed & Creativity Benchmark (`1.5B` Twins on RTX 3060)
+
+Measured directly via `benchmark_ar_vs_diffusion_benefit.py` (KV-cached `Qwen2.5-1.5B` AR vs. Block-KV-cached `Fast_dLLM_v2_1.5B`, `96 tokens`, 5 seeds × 2 prompts, `temp=0.80, top_p=0.92`):
+
+| Model / Mode (`1.5B`, RTX 3060) | Speed | Latency (`96t`) | Fwd Passes | Tok / Fwd | Dist-2 | Dist-3 | Cross-Seed Novelty | Unique Openings |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **AR `Qwen2.5-1.5B` (KV-cached)** | `34.4 t/s` | `2.79s` | `96.0` | `1.00` | **`0.888`** | **`0.959`** | **`0.981`** | `5/5, 5/5` |
+| **BlockDiff `Fast_dLLM_v2_1.5B` (`th=0.90`)** | `31.5 t/s` | `3.04s` | `87.0` | `1.10` | `0.807` | `0.896` | `0.975` | `5/5, 5/5` |
+| **BlockDiff `Fast_dLLM_v2_1.5B` (`th=0.75`)** | `34.6 t/s` | `2.78s` | `75.9` | `1.26` | `0.724` | `0.815` | `0.975` | `5/5, 5/5` |
+| **BlockDiff `Fast_dLLM_v2_1.5B` (`th=0.55`)** | **`41.7 t/s`** (`1.21×`) | **`2.30s`** | `68.4` | `1.40` | `0.670` | `0.746` | `0.968` | `5/5, 5/5` |
+
+**Takeaway:** On open-ended creative prose, block diffusion is neither dramatically faster (`0.92×–1.21×`) nor inherently more diverse than AR (lower thresholds trade diversity for parallel speed). Its unique edge is **native bidirectional / future-anchored conditioning** (infilling, end-rhyme/meter pinning, and in-place MIN-violation repair), plus larger speedups on low-entropy structured outputs.
+
+---
+
 ## Honest Limitations Observed
 
 1. **Instruct-Checkpoint Reflexes:** Because `Fast_dLLM_v2_1.5B` was adapted from `Qwen2.5-1.5B-Instruct` (rather than `Qwen2.5-1.5B-Base`), raw sentence prefixes occasionally trigger Instruct reflexes (`"the final answer is C."` in `v3 R1` Hemingway Opening; `"(Note: ...)"` in `v3 R2` Austen Drawing-Room; `"These two sentences are equivalent..."` in `v3 R1` Hemingway Drawing-Room). BPE-level Self-Abstraction automatically detected and suppressed `' final'`, `'*'`, and `'.*\n\n'` in `R2`, rescuing both Hemingway prompts (`P = 0.983` and `0.977`, `Surp = 3.29b` and `3.69b`), though a **Base (non-Instruct)** 1.5B block-diffusion checkpoint would eliminate these reflexes cleanly at the root.
