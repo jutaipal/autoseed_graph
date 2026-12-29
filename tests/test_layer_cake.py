@@ -180,3 +180,96 @@ def test_additive_vs_max_threshold_mode():
     s_max = ag.cmi_screen_binary(logits, F, y, set(), rule_bits=rb, n_null=39, threshold_mode="max", seed=19)
     assert s_add["net_bits"][0] < 0.0, "Additive mode must reject candidate that cannot pay floor + rule_bits"
     assert s_max["net_bits"][0] > 0.0, "Explicit max mode must accept when cmi > max(floor, rule_bits)"
+
+
+def test_rare_class_ovr_fixes_rademacher_self_censorship():
+    """Regression for small-n_pos rare-class OvR (n_pos=5, N=200, M=210, p0=0.025):
+    - Legacy Rademacher suffers heavy-tail positive residual leverage ((1-p0)^2 >> p0*(1-p0)),
+      inflating floor_bits and censoring true signals across rare-class tasks.
+    - Default null_mode='model_score' keeps floor_bits calibrated, recovers true rare-class
+      signals at much higher power, AND maintains FWER <= alpha under pure rare-class null."""
+    N, M, n_pos = 200, 210, 5
+    rad_rec, ms_rec = 0, 0
+    rad_floors, ms_floors = [], []
+    for s in range(10):
+        rng = np.random.default_rng(100 + s)
+        F = rng.standard_normal((N, M))
+        y = np.zeros(N, dtype=np.float64)
+        y[:n_pos] = 1.0
+        F[:n_pos, 17] += 2.5
+        lg = np.full(N, np.log(n_pos / (N - n_pos)))
+        sr = ag.cmi_screen_binary(lg, F, y, set(), null_mode="rademacher", n_null=39, alpha=0.05, seed=s)
+        sm = ag.cmi_screen_binary(lg, F, y, set(), null_mode="model_score", n_null=39, alpha=0.05, seed=s)
+        rad_floors.append(float(sr["floor_bits"]))
+        ms_floors.append(float(sm["floor_bits"]))
+        if float(sr["net_bits"][17]) > 1.0:
+            rad_rec += 1
+        if float(sm["net_bits"][17]) > 1.0:
+            ms_rec += 1
+
+    assert ms_rec >= 8, f"Expected model_score >= 8/10 rare-class recovery, got {ms_rec}/10"
+    assert ms_rec > rad_rec, f"Expected model_score ({ms_rec}/10) > rademacher ({rad_rec}/10)"
+    assert np.mean(ms_floors) < 0.75 * np.mean(rad_floors), (
+        f"Expected model_score floor ({np.mean(ms_floors):.1f}b) << rademacher ({np.mean(rad_floors):.1f}b)"
+    )
+
+    # Pure rare-class null (n_pos=5, N=200, M=210) stays strictly FWER-calibrated
+    fp = 0
+    for s in range(20):
+        r2 = np.random.default_rng(5000 + s)
+        Fn = r2.standard_normal((N, M))
+        yn = np.zeros(N, dtype=np.float64)
+        yn[:n_pos] = 1.0
+        out = ag.layer_cake_fit_binary(
+            Fn, yn, max_layers=3, per_layer_k=4, null_mode="model_score", n_null=39, alpha=0.05, seed=s,
+        )
+        if out["n_layers"] > 0:
+            fp += 1
+    assert fp <= 3, f"Rare-class pure-null FWER too high under model_score: {fp}/20"
+
+
+def test_imbalanced_19class_multiclass_layer_cake():
+    """Tests pooled softmax layer_cake_fit_multiclass on an imbalanced 19-class regime
+    mirroring the 19-guitarist benchmark (n_pos = 4..17 per artist, M = 210)."""
+    rng = np.random.default_rng(1919)
+    C, M = 19, 210
+    class_counts = np.linspace(4, 17, C).round().astype(int)
+    y_tr = np.concatenate([np.full(cnt, c, dtype=np.int64) for c, cnt in enumerate(class_counts)])
+    N_tr = len(y_tr)
+    F_tr = rng.standard_normal((N_tr, M))
+
+    # Plant 5 distinct shared features encoding unique 5-bit signatures for all 19 classes (2^5 = 32 > 19)
+    planted = [3, 27, 64, 112, 180]
+    W_true = np.zeros((len(planted), C), dtype=np.float64)
+    for j in range(len(planted)):
+        for c in range(C):
+            W_true[j, c] = 2.2 if (((c + 1) >> j) & 1) else -2.2
+    for i in range(N_tr):
+        for j, fid in enumerate(planted):
+            F_tr[i, fid] += W_true[j, y_tr[i]]
+
+    # Held-out validation set from same generative process
+    y_va = np.repeat(np.arange(C, dtype=np.int64), 5)
+    F_va = rng.standard_normal((len(y_va), M))
+    for i in range(len(y_va)):
+        for j, fid in enumerate(planted):
+            F_va[i, fid] += W_true[j, y_va[i]]
+
+    res = ag.layer_cake_fit_multiclass(
+        F_tr, y_tr, n_classes=C, F_va=F_va, y_va=y_va,
+        max_layers=6, per_layer_k=3, l2_reg=0.05, n_null=39, alpha=0.05, seed=19,
+    )
+    active = set(res["active_ids"])
+    assert set(planted).issubset(active), f"Missed planted 19-class features: {active}"
+    lg_va = F_va[:, res["active_ids"]] @ res["weights"] + res["bias"][None, :]
+    acc = float(np.mean(np.argmax(lg_va, axis=1) == y_va))
+    assert acc > 0.80, f"Expected strong 19-class accuracy (chance=5.3%), got {acc:.3f}"
+
+    # Pure null 19-class labels must stop cleanly at L=0
+    y_null = rng.permutation(y_tr)
+    res_null = ag.layer_cake_fit_multiclass(
+        rng.standard_normal((N_tr, M)), y_null, n_classes=C,
+        max_layers=4, per_layer_k=3, n_null=39, alpha=0.05, seed=19,
+    )
+    assert res_null["n_layers"] == 0 and res_null["active_ids"] == []
+

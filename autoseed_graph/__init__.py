@@ -18,7 +18,8 @@ from .pwm_grow import grow_pwm
 from .dyadic import (dyadic_shell_graph, permute_fibers, is_homotypic_local, filter_homotypic,
                      soft_graph_pwm_scores, screen_dyadic_motifs)
 from .layer_cake import (cmi_screen_binary, cmi_screen_multiclass,
-                         layer_cake_fit_binary, crystal_fluid_mdl_gate)
+                         layer_cake_fit_binary, layer_cake_fit_multiclass,
+                         crystal_fluid_mdl_gate)
 
 try:  # C/OpenMP core, built at install time (setup.py); optional
     from . import fastmotifs

@@ -76,24 +76,55 @@ def cmi_screen_binary(
     alpha: float = 0.05,
     round_tax_bits: float = 0.0,
     threshold_mode: str = "additive",
+    null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
-    """Exact 1-step Fisher CMI (bits) + Rademacher wild-bootstrap sampling-error floor (binary)."""
+    """Exact 1-step Fisher CMI (bits) + search-calibrated sampling-error floor (binary).
+
+    Parameters
+    ----------
+    null_mode : {'model_score', 'rademacher', 'permutation'}, default 'model_score'
+        - ``'model_score'`` (default): exact conditional null under ``H_0: Y_i ~ Bernoulli(p_i)``.
+          Uses exact label permutation when ``p`` is constant (e.g. Layer 1, preserving exact
+          ``n_pos``) and exact conditional Bernoulli(p_i) draws on later layers. Fixes the
+          small-``n_pos`` Rademacher self-censorship bug where rare-positive residual leverage
+          ``(1 - p_0)^2 >> p_0(1 - p_0)`` inflates ``floor_bits`` above even a perfect signal.
+        - ``'rademacher'``: wild-bootstrap sign flips on observed residuals ``r * sgn``
+          (exact when ``p_i ~ 0.5``, overly conservative when ``n_pos < 20`` and ``p_0 << 0.5``).
+        - ``'permutation'``: always permute ``y`` (exact for constant ``p``).
+    """
     F = np.asarray(F, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     N, M = F.shape
     p = _sigmoid(np.asarray(logits, dtype=np.float64))
     r = y - p
     v = p * (1.0 - p)
-    g = r @ F
-    fish = (v @ (F * F)) + 1e-8
+    v_sum = float(np.sum(v)) + 1e-12
+    # Intercept-orthogonal Rao score features F_eff = F - E_v[F]
+    f_mean = (v @ F) / v_sum
+    F_eff = F - f_mean[None, :]
+    g = r @ F_eff
+    fish = (v @ (F_eff * F_eff)) + 1e-8
     cmi_bits = np.where(fish > 1e-6, (g * g) / (2.0 * fish) / math.log(2.0), 0.0)
 
     rng = np.random.default_rng(seed)
     null_max = np.zeros(max(1, n_null), dtype=np.float64)
+    p_const = bool(np.ptp(p) < 1e-9)
     for k in range(len(null_max)):
-        sgn = rng.choice(np.array([-1.0, 1.0]), size=N)
-        gn = (r * sgn) @ F
+        if null_mode == "model_score":
+            if p_const:
+                r_null = rng.permutation(y) - p
+            else:
+                y_star = (rng.random(N) < p).astype(np.float64)
+                r_null = y_star - p
+            gn = r_null @ F_eff
+        elif null_mode == "permutation":
+            gn = (rng.permutation(y) - p) @ F_eff
+        elif null_mode == "rademacher":
+            sgn = rng.choice(np.array([-1.0, 1.0]), size=N)
+            gn = (r * sgn) @ F_eff
+        else:
+            raise ValueError(f"Unknown null_mode={null_mode!r}; expected 'model_score', 'rademacher', or 'permutation'.")
         cn = np.where(fish > 1e-6, (gn * gn) / (2.0 * fish) / math.log(2.0), 0.0)
         if active_set:
             cn[list(active_set)] = 0.0
@@ -115,7 +146,15 @@ def cmi_screen_binary(
         floor_bits=floor_bits,
         round_tax_bits=float(round_tax_bits),
         threshold_bits=threshold,
+        null_mode=null_mode,
     )
+
+
+def _sample_categorical_rows(p: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    cdf = np.cumsum(p, axis=1)
+    cdf[:, -1] = 1.0
+    u = rng.random((p.shape[0], 1))
+    return np.clip(np.sum(u > cdf, axis=1), 0, p.shape[1] - 1).astype(np.int64)
 
 
 def cmi_screen_multiclass(
@@ -128,31 +167,90 @@ def cmi_screen_multiclass(
     alpha: float = 0.05,
     round_tax_bits: float = 0.0,
     threshold_mode: str = "additive",
+    null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
-    """Exact 1-step Fisher CMI (bits) + Rademacher wild-bootstrap floor (multiclass F: (N, M, C))."""
+    """Exact 1-step pooled multiclass Fisher CMI (bits) + calibrated sampling-error floor.
+
+    Supports BOTH:
+    - ``F`` of shape ``(N, M, C)`` (class-specific feature tensor, e.g. music rules), and
+    - ``F`` of shape ``(N, M)`` (shared feature matrix across all ``C`` classes, pooling
+      Fisher information across all classes via the exact multinomial Moore-Penrose identity
+      ``sum_c g_{mc}^2 / sum_i p_{ic} F_{eff,im}^2 / (2 ln 2)``, reducing identically to
+      ``cmi_screen_binary`` when ``C == 2``).
+
+    Defaults to ``null_mode='model_score'`` (exact permutation when ``p`` is constant, exact
+    conditional ``Categorical(p_i)`` draws otherwise) to avoid rare-class Rademacher leverage.
+    """
     F = np.asarray(F, dtype=np.float64)
     y = np.asarray(y, dtype=np.int64)
-    N, M, _ = F.shape
-    ar = np.arange(N)
     p = _softmax(np.asarray(logits, dtype=np.float64))
-
-    ef = np.einsum("nc,nmc->nm", p, F)
-    ef2 = np.einsum("nc,nmc->nm", p, F * F)
-    s_mat = F[ar, :, y] - ef
-    g = np.sum(s_mat, axis=0)
-    fish = np.sum(np.maximum(ef2 - ef * ef, 0.0), axis=0) + 1e-8
-    cmi_bits = np.where(fish > 1e-6, (g * g) / (2.0 * fish) / math.log(2.0), 0.0)
-
+    N, C = p.shape
+    ar = np.arange(N)
     rng = np.random.default_rng(seed)
     null_max = np.zeros(max(1, n_null), dtype=np.float64)
-    for k in range(len(null_max)):
-        sgn = rng.choice(np.array([-1.0, 1.0]), size=(N, 1))
-        gn = np.sum(s_mat * sgn, axis=0)
-        cn = np.where(fish > 1e-6, (gn * gn) / (2.0 * fish) / math.log(2.0), 0.0)
-        if active_set:
-            cn[list(active_set)] = 0.0
-        null_max[k] = float(np.max(cn)) if M > 0 else 0.0
+    p_const = bool(np.max(np.ptp(p, axis=0)) < 1e-9)
+
+    if F.ndim == 3:
+        _, M, _ = F.shape
+        ef = np.einsum("nc,nmc->nm", p, F)
+        ef2 = np.einsum("nc,nmc->nm", p, F * F)
+        s_mat = F[ar, :, y] - ef
+        g = np.sum(s_mat, axis=0)
+        fish = np.sum(np.maximum(ef2 - ef * ef, 0.0), axis=0) + 1e-8
+        cmi_bits = np.where(fish > 1e-6, (g * g) / (2.0 * fish) / math.log(2.0), 0.0)
+
+        for k in range(len(null_max)):
+            if null_mode == "model_score":
+                y_star = rng.permutation(y) if p_const else _sample_categorical_rows(p, rng)
+                gn = np.sum(F[ar, :, y_star] - ef, axis=0)
+            elif null_mode == "permutation":
+                y_star = rng.permutation(y)
+                gn = np.sum(F[ar, :, y_star] - ef, axis=0)
+            elif null_mode == "rademacher":
+                sgn = rng.choice(np.array([-1.0, 1.0]), size=(N, 1))
+                gn = np.sum(s_mat * sgn, axis=0)
+            else:
+                raise ValueError(f"Unknown null_mode={null_mode!r}")
+            cn = np.where(fish > 1e-6, (gn * gn) / (2.0 * fish) / math.log(2.0), 0.0)
+            if active_set:
+                cn[list(active_set)] = 0.0
+            null_max[k] = float(np.max(cn)) if M > 0 else 0.0
+    elif F.ndim == 2:
+        _, M = F.shape
+        # Center F per-column (nuisance-adjusted for class intercepts b_c)
+        F_eff = F - np.mean(F, axis=0, keepdims=True)
+        F2 = F_eff * F_eff
+        Y_oh = np.zeros((N, C), dtype=np.float64)
+        Y_oh[ar, y] = 1.0
+        R = Y_oh - p  # (N, C)
+        G = F_eff.T @ R  # (M, C)
+        D = F2.T @ p + 1e-8  # (M, C): exact Moore-Penrose multinomial denominator
+        cmi_bits = np.sum(np.where(D > 1e-6, (G * G) / D, 0.0), axis=1) / (2.0 * math.log(2.0))
+
+        for k in range(len(null_max)):
+            if null_mode == "model_score":
+                y_star = rng.permutation(y) if p_const else _sample_categorical_rows(p, rng)
+                Y_s = np.zeros((N, C), dtype=np.float64)
+                Y_s[ar, y_star] = 1.0
+                Gn = F_eff.T @ (Y_s - p)
+            elif null_mode == "permutation":
+                y_star = rng.permutation(y)
+                Y_s = np.zeros((N, C), dtype=np.float64)
+                Y_s[ar, y_star] = 1.0
+                Gn = F_eff.T @ (Y_s - p)
+            elif null_mode == "rademacher":
+                sgn = rng.choice(np.array([-1.0, 1.0]), size=(N, 1))
+                Gn = F_eff.T @ (R * sgn)
+            else:
+                raise ValueError(f"Unknown null_mode={null_mode!r}")
+            cn = np.sum(np.where(D > 1e-6, (Gn * Gn) / D, 0.0), axis=1) / (2.0 * math.log(2.0))
+            if active_set:
+                cn[list(active_set)] = 0.0
+            null_max[k] = float(np.max(cn)) if M > 0 else 0.0
+    else:
+        raise ValueError(f"F must have shape (N, M) or (N, M, C), got {F.shape}")
+
     null_sorted = np.sort(null_max)
     q_idx = min(len(null_sorted) - 1, max(0, int(math.ceil((len(null_sorted) + 1) * (1.0 - alpha))) - 1))
     floor_bits = float(null_sorted[q_idx])
@@ -170,6 +268,7 @@ def cmi_screen_multiclass(
         floor_bits=floor_bits,
         round_tax_bits=float(round_tax_bits),
         threshold_bits=threshold,
+        null_mode=null_mode,
     )
 
 
@@ -229,11 +328,13 @@ def layer_cake_fit_binary(
     alpha: float = 0.05,
     use_kraft_round_tax: bool = True,
     threshold_mode: str = "additive",
+    null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
     """Fits a clean Layer-Cake CMI model for binary classification/detection with:
-    - Rademacher sampling-error floor + telescoping Kraft round tax ``log2(layer * (layer + 1))``
-      conserving multi-round FWER across adaptive layers (``sum_l 1/(l*(l+1)) = 1``),
+    - Calibrated conditional score null (``null_mode='model_score'`` by default, avoiding
+      small-``n_pos`` Rademacher leverage self-censorship) + telescoping Kraft round tax
+      ``log2(layer * (layer + 1))`` conserving multi-round FWER (``sum_l 1/(l*(l+1)) = 1``),
     - Explicit additive threshold ``floor_bits + round_tax_bits + rule_bits`` (or ``'max'``),
     - Joint Back-Solve + explaining-away pruning, and
     - Strict validation stopping: rejects any layer that fails to improve held-out NLL by
@@ -268,7 +369,7 @@ def layer_cake_fit_binary(
         scr = cmi_screen_binary(
             lg_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
             n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
-            threshold_mode=threshold_mode, seed=seed + 97 * layer,
+            threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 97 * layer,
         )
         net = scr["net_bits"]
         order = np.argsort(-net)
@@ -339,6 +440,192 @@ def layer_cake_fit_binary(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
+        n_layers=len(history),
+        stop_reason=stop_reason,
+        history=history,
+    )
+
+
+def _solve_multiclass_softmax(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    n_classes: int,
+    active_ids: Sequence[int],
+    l2_reg: float = 0.02,
+    frozen_prefix: int = 0,
+    prev_W: Optional[np.ndarray] = None,
+    prev_b: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    N = len(y_tr)
+    C = int(n_classes)
+    ar = np.arange(N)
+    if frozen_prefix > 0 and prev_W is not None and prev_b is not None:
+        base_lg = F_tr[:, active_ids[:frozen_prefix]] @ prev_W + prev_b[None, :]
+        X = F_tr[:, active_ids[frozen_prefix:]]
+        fit_bias = False
+    else:
+        base_lg = np.zeros((N, C), dtype=np.float64)
+        X = F_tr[:, active_ids]
+        fit_bias = True
+    K = X.shape[1]
+
+    def fg(params):
+        if fit_bias:
+            W = params[:K * C].reshape(K, C)
+            b = params[K * C:]
+            lg = base_lg + X @ W + b[None, :]
+        else:
+            W = params.reshape(K, C)
+            lg = base_lg + X @ W
+        mx = np.max(lg, axis=1, keepdims=True)
+        ex = np.exp(lg - mx)
+        sum_ex = np.sum(ex, axis=1, keepdims=True)
+        p = ex / sum_ex
+        lse = mx[:, 0] + np.log(sum_ex[:, 0])
+        loss = float(np.mean(lse - lg[ar, y_tr])) + 0.5 * l2_reg * float(np.sum(W * W))
+        diff = p
+        diff[ar, y_tr] -= 1.0
+        diff /= float(N)
+        gW = X.T @ diff + l2_reg * W
+        if fit_bias:
+            gb = np.sum(diff, axis=0)
+            return loss, np.concatenate([gW.ravel(), gb])
+        return loss, gW.ravel()
+
+    x0 = np.zeros(K * C + (C if fit_bias else 0), dtype=np.float64)
+    opt = minimize(fg, x0, jac=True, method="L-BFGS-B", options={"maxiter": 80})
+    if fit_bias:
+        return opt.x[:K * C].reshape(K, C), opt.x[K * C:]
+    return np.vstack([prev_W, opt.x.reshape(K, C)]), prev_b.copy()
+
+
+def layer_cake_fit_multiclass(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    n_classes: Optional[int] = None,
+    F_va: Optional[np.ndarray] = None,
+    y_va: Optional[np.ndarray] = None,
+    rule_bits: Optional[np.ndarray] = None,
+    max_layers: int = 12,
+    per_layer_k: int = 8,
+    joint_solve: bool = True,
+    prune_tol: float = 0.015,
+    max_corr: float = 0.85,
+    l2_reg: float = 0.02,
+    min_val_gain_bits: float = 0.0,
+    n_null: int = 39,
+    alpha: float = 0.05,
+    use_kraft_round_tax: bool = True,
+    threshold_mode: str = "additive",
+    null_mode: str = "model_score",
+    seed: int = 0,
+) -> Dict[str, object]:
+    """Pooled multiclass softmax Layer-Cake CMI model for shared features ``F_tr: (N, M)``.
+
+    Pools Fisher information across all ``C`` classes in ``cmi_screen_multiclass`` (avoiding
+    rare-class OvR underpowering) with calibrated conditional score null (``null_mode='model_score'``),
+    telescoping Kraft round tax, Joint Softmax Back-Solve, explaining-away pruning, and strict
+    validation NLL stopping.
+    """
+    if min_val_gain_bits < 0.0:
+        raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
+
+    F_tr = np.asarray(F_tr, dtype=np.float64)
+    y_tr = np.asarray(y_tr, dtype=np.int64)
+    N_tr, M = F_tr.shape
+    C = int(n_classes) if n_classes is not None else int(np.max(y_tr)) + 1
+    counts = np.bincount(y_tr, minlength=C).astype(np.float64)
+    p0 = np.clip((counts + 0.5) / (N_tr + 0.5 * C), 1e-6, 1.0)
+    b0 = np.log(p0)
+    b0 -= np.mean(b0)
+
+    active_ids: List[int] = []
+    W = np.zeros((0, C), dtype=np.float64)
+    b = b0.copy()
+    lg_tr = np.broadcast_to(b[None, :], (N_tr, C)).copy()
+    best_va_bits = (
+        _nll_bits_multiclass(np.broadcast_to(b[None, :], (len(y_va), C)), np.asarray(y_va, dtype=np.int64))
+        if (F_va is not None and y_va is not None)
+        else math.inf
+    )
+
+    history = []
+    stop_reason = "max_layers_reached"
+
+    for layer in range(1, max_layers + 1):
+        round_tax = math.log2(layer * (layer + 1)) if use_kraft_round_tax else 0.0
+        scr = cmi_screen_multiclass(
+            lg_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
+            n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
+            threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 97 * layer,
+        )
+        net = scr["net_bits"]
+        order = np.argsort(-net)
+        picked: List[int] = []
+        for idx in order:
+            idx = int(idx)
+            if idx in active_ids or net[idx] <= 0.0:
+                break
+            if picked and max_corr < 1.0:
+                x_cand = F_tr[:, idx] - F_tr[:, idx].mean()
+                n_c = float(np.linalg.norm(x_cand)) + 1e-12
+                P = F_tr[:, picked] - F_tr[:, picked].mean(axis=0, keepdims=True)
+                n_p = np.linalg.norm(P, axis=0) + 1e-12
+                if float(np.max(np.abs((P.T @ x_cand) / (n_p * n_c)))) > max_corr:
+                    continue
+            picked.append(idx)
+            if len(picked) >= per_layer_k:
+                break
+
+        if not picked:
+            stop_reason = f"cmi_sampling_floor_at_layer_{layer}"
+            break
+
+        prev_n = len(active_ids)
+        cand_ids = active_ids + picked
+        cand_W, cand_b = _solve_multiclass_softmax(
+            F_tr, y_tr, C, cand_ids, l2_reg=l2_reg,
+            frozen_prefix=(0 if joint_solve else prev_n),
+            prev_W=(None if joint_solve else W),
+            prev_b=(None if joint_solve else b),
+        )
+
+        n_pruned = 0
+        if joint_solve and prune_tol > 0.0 and len(cand_ids) > per_layer_k:
+            max_abs = np.max(np.abs(cand_W), axis=1)
+            keep = [j for j in range(len(cand_ids)) if max_abs[j] >= prune_tol]
+            n_pruned = len(cand_ids) - len(keep)
+            if n_pruned > 0 and keep:
+                cand_ids = [cand_ids[j] for j in keep]
+                cand_W, cand_b = _solve_multiclass_softmax(F_tr, y_tr, C, cand_ids, l2_reg=l2_reg)
+
+        va_bits = math.inf
+        if F_va is not None and y_va is not None:
+            lg_va_c = F_va[:, cand_ids] @ cand_W + cand_b[None, :]
+            va_bits = _nll_bits_multiclass(lg_va_c, np.asarray(y_va, dtype=np.int64))
+            no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
+            if no_gain:
+                stop_reason = f"val_sampling_floor_at_layer_{layer}"
+                break
+            best_va_bits = va_bits
+
+        active_ids, W, b = cand_ids, cand_W, cand_b
+        lg_tr = F_tr[:, active_ids] @ W + b[None, :]
+        history.append(dict(
+            layer=layer,
+            n_active=len(active_ids),
+            n_pruned=n_pruned,
+            floor_bits=round(float(scr["floor_bits"]), 3),
+            round_tax_bits=round(float(round_tax), 3),
+            top_cmi_bits=round(float(scr["cmi_bits"][picked[0]]), 3),
+            val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
+        ))
+
+    return dict(
+        active_ids=active_ids,
+        weights=W,
+        bias=b,
+        n_classes=C,
         n_layers=len(history),
         stop_reason=stop_reason,
         history=history,
