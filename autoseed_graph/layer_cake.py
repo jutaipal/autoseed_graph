@@ -652,20 +652,265 @@ def layer_cake_fit_multiclass(
     )
 
 
+def _nll_bits_gaussian(preds: np.ndarray, y: np.ndarray) -> float:
+    """Gaussian negative log-likelihood in bits (up to additive constant 0.5*N*log2(2*pi*e))."""
+    mse = max(float(np.mean((y - preds) ** 2)), 1e-12)
+    return 0.5 * float(len(y)) * math.log2(mse)
+
+
+def cmi_screen_gaussian(
+    preds: np.ndarray,
+    F: np.ndarray,
+    y: np.ndarray,
+    active_set: Set[int],
+    rule_bits: Optional[np.ndarray] = None,
+    n_null: int = 39,
+    alpha: float = 0.05,
+    round_tax_bits: float = 0.0,
+    threshold_mode: str = "additive",
+    seed: int = 0,
+) -> Dict[str, object]:
+    """Exact Gaussian CMI (bits) + exact residual-permutation conformal floor for regression.
+
+    For residual ``r = y - preds`` and column-centered feature ``f_m``, the exact 1-DOF
+    Gaussian conditional mutual information in bits is
+        ``N * I(Y; f_m | preds) = (N / (2 ln 2)) * log(1 / (1 - corr(r, f_m)^2))``.
+    Calibrates the search-wide sampling-error floor via exact permutation of the residual
+    vector (exact finite-sample exchangeability under ``I(r; F) = 0``).
+    """
+    F = np.asarray(F, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if F.ndim != 2:
+        raise ValueError(f"F must be 2D (N, M), got shape {F.shape}")
+    N, M = F.shape
+    if M == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return dict(
+            cmi_bits=empty, net_bits=empty, floor_bits=0.0,
+            round_tax_bits=float(round_tax_bits), threshold_bits=empty, null_mode="permutation",
+        )
+    r = y - np.asarray(preds, dtype=np.float64)
+    rc = r - float(np.mean(r))
+    r_ss = float(np.dot(rc, rc))
+    if r_ss <= 1e-12:
+        zeros = np.zeros(M, dtype=np.float64)
+        net = np.full(M, -1e18, dtype=np.float64)
+        return dict(
+            cmi_bits=zeros, net_bits=net, floor_bits=0.0,
+            round_tax_bits=float(round_tax_bits), threshold_bits=zeros, null_mode="permutation",
+        )
+
+    Fc = F - np.mean(F, axis=0, keepdims=True)
+    f_ss = np.sum(Fc * Fc, axis=0)
+    valid = f_ss > 1e-12
+    denom = np.sqrt(np.where(valid, f_ss * r_ss, 1.0))
+
+    def _cmi_from_r(rv: np.ndarray) -> np.ndarray:
+        corr2 = np.where(valid, ((rv @ Fc) / denom) ** 2, 0.0)
+        corr2 = np.clip(corr2, 0.0, 1.0 - 1e-12)
+        return -0.5 * float(N) * np.log(1.0 - corr2) / math.log(2.0)
+
+    cmi_bits = _cmi_from_r(rc)
+    rng = np.random.default_rng(seed)
+    null_max = np.zeros(max(1, n_null), dtype=np.float64)
+    for k_idx in range(len(null_max)):
+        rp = rc[rng.permutation(N)]
+        cn = _cmi_from_r(rp)
+        if active_set:
+            cn[list(active_set)] = 0.0
+        null_max[k_idx] = float(np.max(cn)) if M > 0 else 0.0
+
+    null_sorted = np.sort(null_max)
+    q_idx = min(len(null_sorted) - 1, max(0, int(math.ceil((len(null_sorted) + 1) * (1.0 - alpha))) - 1))
+    floor_bits = float(null_sorted[q_idx])
+
+    costs = np.zeros(M, dtype=np.float64) if rule_bits is None else np.asarray(rule_bits, dtype=np.float64)
+    if threshold_mode == "additive":
+        threshold = floor_bits + float(round_tax_bits) + costs
+    elif threshold_mode == "max":
+        threshold = np.maximum(floor_bits + float(round_tax_bits), costs)
+    else:
+        raise ValueError(f"threshold_mode must be 'additive' or 'max', got {threshold_mode!r}")
+
+    net_bits = cmi_bits - threshold
+    if active_set:
+        idx = list(active_set)
+        net_bits[idx] = -1e18
+        cmi_bits[idx] = 0.0
+    return dict(
+        cmi_bits=cmi_bits, net_bits=net_bits, floor_bits=floor_bits,
+        round_tax_bits=float(round_tax_bits), threshold_bits=threshold, null_mode="permutation",
+    )
+
+
+def _solve_gaussian_ridge(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: Sequence[int],
+    l2_reg: float = 0.02,
+    frozen_prefix: int = 0,
+    prev_w: Optional[np.ndarray] = None,
+    prev_b: float = 0.0,
+) -> Tuple[np.ndarray, float]:
+    N = len(y_tr)
+    if frozen_prefix > 0 and prev_w is not None:
+        base = F_tr[:, active_ids[:frozen_prefix]] @ prev_w + prev_b
+        X = F_tr[:, active_ids[frozen_prefix:]]
+        y_res = y_tr - base
+        K = X.shape[1]
+        A = (X.T @ X) / float(N) + float(l2_reg) * np.eye(K, dtype=np.float64)
+        w_new = np.linalg.solve(A, (X.T @ y_res) / float(N))
+        return np.concatenate([prev_w, w_new]), float(prev_b)
+
+    X = F_tr[:, active_ids]
+    K = X.shape[1]
+    x_mu = np.mean(X, axis=0)
+    y_mu = float(np.mean(y_tr))
+    Xc = X - x_mu
+    yc = y_tr - y_mu
+    A = (Xc.T @ Xc) / float(N) + float(l2_reg) * np.eye(K, dtype=np.float64)
+    w = np.linalg.solve(A, (Xc.T @ yc) / float(N))
+    b = y_mu - float(np.dot(x_mu, w))
+    return w, float(b)
+
+
+def layer_cake_fit_gaussian(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    F_va: Optional[np.ndarray] = None,
+    y_va: Optional[np.ndarray] = None,
+    rule_bits: Optional[np.ndarray] = None,
+    max_layers: int = 12,
+    per_layer_k: int = 8,
+    joint_solve: bool = True,
+    prune_tol: float = 0.01,
+    max_corr: float = 0.85,
+    l2_reg: float = 0.02,
+    min_val_gain_bits: float = 0.0,
+    use_kraft_round_tax: bool = True,
+    threshold_mode: str = "additive",
+    n_null: int = 39,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> Dict[str, object]:
+    """Clean Layer-Cake CMI peeling for continuous Gaussian regression with exact residual-permutation
+    conformal floor, telescoping Kraft round tax, Joint Ridge Back-Solve, and explaining-away pruning."""
+    F_tr = np.asarray(F_tr, dtype=np.float64)
+    y_tr = np.asarray(y_tr, dtype=np.float64)
+    N_tr, M = F_tr.shape
+    b0 = float(np.mean(y_tr))
+
+    active_ids: List[int] = []
+    w = np.zeros(0, dtype=np.float64)
+    b = b0
+    pred_tr = np.full(N_tr, b0, dtype=np.float64)
+    best_va_bits = _nll_bits_gaussian(np.full(len(y_va), b0), np.asarray(y_va, dtype=np.float64)) if F_va is not None else math.inf
+
+    history = []
+    stop_reason = "max_layers_reached"
+
+    for layer in range(1, max_layers + 1):
+        round_tax = math.log2(float(layer * (layer + 1))) if use_kraft_round_tax else 0.0
+        scr = cmi_screen_gaussian(
+            pred_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
+            n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
+            threshold_mode=threshold_mode, seed=seed + 97 * layer,
+        )
+        net = scr["net_bits"]
+        order = np.argsort(-net)
+        picked: List[int] = []
+        for idx in order:
+            idx = int(idx)
+            if idx in active_ids or net[idx] <= 0.0:
+                break
+            if picked and max_corr < 1.0:
+                x_cand = F_tr[:, idx] - float(np.mean(F_tr[:, idx]))
+                n_c = float(np.linalg.norm(x_cand)) + 1e-12
+                P = F_tr[:, picked] - np.mean(F_tr[:, picked], axis=0, keepdims=True)
+                n_p = np.linalg.norm(P, axis=0) + 1e-12
+                if float(np.max(np.abs((P.T @ x_cand) / (n_p * n_c)))) > max_corr:
+                    continue
+            picked.append(idx)
+            if len(picked) >= per_layer_k:
+                break
+
+        if not picked:
+            stop_reason = f"cmi_sampling_floor_at_layer_{layer}"
+            break
+
+        prev_n = len(active_ids)
+        cand_ids = active_ids + picked
+        cand_w, cand_b = _solve_gaussian_ridge(
+            F_tr, y_tr, cand_ids, l2_reg=l2_reg,
+            frozen_prefix=(0 if joint_solve else prev_n),
+            prev_w=(None if joint_solve else w),
+            prev_b=b,
+        )
+
+        n_pruned = 0
+        if joint_solve and prune_tol > 0.0 and len(cand_ids) > per_layer_k:
+            col_sd = np.std(F_tr[:, cand_ids], axis=0)
+            eff_w = np.abs(cand_w) * np.where(col_sd > 1e-8, col_sd, 1.0)
+            y_sd = max(float(np.std(y_tr)), 1e-8)
+            keep = [j for j in range(len(cand_ids)) if eff_w[j] >= prune_tol * y_sd]
+            n_pruned = len(cand_ids) - len(keep)
+            if n_pruned > 0 and keep:
+                cand_ids = [cand_ids[j] for j in keep]
+                cand_w, cand_b = _solve_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+
+        va_bits = math.inf
+        if F_va is not None and y_va is not None:
+            pred_va_c = np.asarray(F_va, dtype=np.float64)[:, cand_ids] @ cand_w + cand_b
+            va_bits = _nll_bits_gaussian(pred_va_c, np.asarray(y_va, dtype=np.float64))
+            no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
+            if no_gain:
+                stop_reason = f"val_sampling_floor_at_layer_{layer}"
+                break
+            best_va_bits = va_bits
+
+        active_ids, w, b = cand_ids, cand_w, cand_b
+        pred_tr = F_tr[:, active_ids] @ w + b
+        history.append(dict(
+            layer=layer,
+            n_active=len(active_ids),
+            n_pruned=n_pruned,
+            floor_bits=round(float(scr["floor_bits"]), 3),
+            round_tax_bits=round(float(round_tax), 3),
+            top_cmi_bits=round(float(scr["cmi_bits"][picked[0]]), 3),
+            val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
+        ))
+
+    return dict(
+        active_ids=active_ids,
+        weights=w,
+        bias=float(b),
+        n_layers=len(history),
+        stop_reason=stop_reason,
+        history=history,
+    )
+
+
 def crystal_fluid_mdl_gate(
     crystal_val_logits: np.ndarray,
     fluid_val_logits: np.ndarray,
     y_val: np.ndarray,
     multiclass: bool = False,
+    regression: bool = False,
     switch_overhead_bits: float = 1.0,
     alpha_grid: Sequence[float] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0),
 ) -> Dict[str, object]:
     """1-bit Val-MDL Crystal vs. Crystal+Fluid switch (plus 4-bit quantized blend alpha).
 
-    Activates Fluid blend iff validation log-loss improves by strictly more than
-    `switch_overhead_bits + alpha_code_bits` (5 bits total).
+    Supports binary log-loss (default), multiclass softmax (`multiclass=True`), and
+    continuous Gaussian regression (`regression=True`). Activates Fluid blend iff validation
+    MDL improves by strictly more than ``switch_overhead_bits + alpha_code_bits`` (5 bits total).
     """
-    nll_fn = _nll_bits_multiclass if multiclass else _nll_bits_binary
+    if regression:
+        nll_fn = _nll_bits_gaussian
+    elif multiclass:
+        nll_fn = _nll_bits_multiclass
+    else:
+        nll_fn = _nll_bits_binary
     crys_bits = nll_fn(crystal_val_logits, y_val)
     best_bits = crys_bits
     best_alpha = 0.0

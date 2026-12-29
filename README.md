@@ -11,6 +11,32 @@ For the mathematical basis of why `(1-edit + 1-shift)` excess local maxima and m
 parallel-slope shoulders separate causal motifs from collateral shifts (with links to the 31
 Lean 4 formal proofs), see [THEORY.md](THEORY.md).
 
+## Mission & Unifying Architecture
+
+This package serves the overarching research mission documented in
+[`self-abstracting-networks/MISSION.md`](https://github.com/jutaipal/self-abstracting-networks/blob/main/MISSION.md):
+**turn biology into a quantitative, predictive hard science**—maximising held-out predictive
+accuracy, 1-bp variant-effect calibration, rare/masked mechanism recovery, and sample efficiency
+(**nothing is sacred except predictive performance**; every algorithm here is a testable,
+replaceable component).
+
+All modules in `autoseed_graph` are stages of one unified 4-stage discovery operator:
+1. **Symmetry-quotiented representation** (`kmer_nd`, `graph_motifs.canonical`/`collapse_twins`,
+   `dyadic.dyadic_shell_graph`).
+2. **Exchangeable null calibration & PSF deconvolution** (`graph_motifs`/`fastmotifs` nulls,
+   `shoulders.screen_motifs`, `dyadic.permute_fibers`/`filter_homotypic`).
+3. **Full continuous/fuzzy PWM abstraction** (`shoulders.graph_pwm`, `pwm_grow.grow_pwm`,
+   `dyadic.soft_graph_pwm_scores`, `hierarchical_pwm.fit_hierarchical_pwm`).
+4. **Hierarchical residual CMI peeling, joint back-solve & 1-bit Crystal/Fluid gate**
+   (`layer_cake`, `hierarchical_pwm`).
+
+**Implementation standard (no partial k-mer-only shortcuts):** Partial k-mer-only prototypes should
+not be left behind as separate parallel pipelines. Full continuous/fuzzy PWM abstraction
+(`mode="pwm"`) is the canonical default across both sequence (`fit_hierarchical_pwm`) and graph
+(`soft_graph_pwm_scores`) engines; reverting to exact discrete k-mers/subgraphs is always exposed
+as an explicit option (`mode="kmer"` / `mode="exact"`, plus `subtract=True|False` and
+`include_fluid=True|False`) inside the same unified implementation for ablations and baselines.
+
 ## The idea
 
 Autoseed picks motif seeds from sequencing data as **local maxima** of k-mer counts. A k-mer is
@@ -74,14 +100,23 @@ Around this core:
   dyadic-shell graphs (1D beat/bp lags or $d$-D radial/fiber shells) with exact `permuted_labels` or
   $SE(d)$ fiber-permutation (`(label, frame)`) spatial null calibration, filters trivial 1-hop
   homotypic smoothness repeats, and scores discovered `k = 2, 3` motifs via additive soft
-  matrix-trace contractions.
+  matrix-trace contractions (`mode="pwm"` default, with `mode="kmer"` / `"exact"` option).
 - **Layer-Cake CMI peeling & Crystal/Fluid MDL gate** (`cmi_screen_binary`, `cmi_screen_multiclass`,
-  `layer_cake_fit_binary`, `crystal_fluid_mdl_gate`): iterative conditional mutual information
-  peeling calibrated by Rademacher wild-bootstrap sampling-error floors (`n_null=39`), telescoping
+  `cmi_screen_gaussian`, `layer_cake_fit_binary`, `layer_cake_fit_multiclass`,
+  `layer_cake_fit_gaussian`, `crystal_fluid_mdl_gate`): iterative conditional mutual information
+  peeling calibrated by exact conditional score/permutation floors (`n_null=39`), telescoping
   Kraft round tax $\log_2(\ell(\ell+1))$ for multi-layer FWER conservation, explicit additive
   noise + rule bit thresholds (`threshold_mode="additive"|"max"`), Joint Back-Solve with
   explaining-away pruning, strict held-out validation stopping (`min_val_gain_bits`), and a 1-bit
-  Val-MDL switch between compact interpretable Crystal models and Crystal+Fluid blends.
+  Val-MDL switch between compact interpretable Crystal models and Crystal+Fluid blends across
+  binary, multiclass, and continuous Gaussian targets.
+- **Unified Hierarchical PWM Abstractor** (`fit_hierarchical_pwm`, `predict_hierarchical_pwm`,
+  `transform_hierarchical_pwm`, `huddinge_local_maxima_1d`, `grow_monomer_pwm`, `score_monomer_pwm`,
+  `grow_bipartite_pwm`, `score_bipartite_pwm`): end-to-end multi-level 1D sequence engine combining
+  vectorized canonical $k$-mer & dyadic gapped shard encoding, Huddinge-1 deconvolution, full
+  continuous monomer PWMs (Level 1), continuous bipartite gapped PWMs & oriented dyadic PWM–PWM
+  epistasis on the Level-1 residual (Level 2), residual re-extraction (Level 2.5), Joint Back-Solve,
+  and optional 1-bit Crystal/Fluid gating (`mode="pwm"` default; `mode="kmer"` explicit revert option).
 - **Collapsing twins** (`collapse_twins`): nodes with the same label and identical labelled neighbours
   (genes of one operon, or all targets of a TF that have no other regulator) are merged into one node
   with a multiplicity before mining, so motifs describe distinct building blocks rather than copies.

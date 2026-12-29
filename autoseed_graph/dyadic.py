@@ -206,7 +206,7 @@ def filter_homotypic(items, local_edge_labels=(1,)):
     return out
 
 
-def soft_graph_pwm_scores(gamma, W_edges, motif_keys, k, normalize=True):
+def soft_graph_pwm_scores(gamma, W_edges, motif_keys, k, normalize=True, mode="pwm"):
     """Exact additive soft/fuzzy Graph-PWM scoring for discovered k=2 or k=3 motif keys.
 
     Parameters
@@ -221,9 +221,15 @@ def soft_graph_pwm_scores(gamma, W_edges, motif_keys, k, normalize=True):
         Motif size (2 or 3).
     normalize : bool
         If True, apply Fisher-Vector-style ``sqrt(max(0, s))`` + L2 unit normalization.
+    mode : ``"pwm"`` (default) or ``"kmer"`` / ``"exact"``
+        Default ``"pwm"`` evaluates the full soft/fuzzy Graph-PWM contraction over ``gamma``
+        and ``W_edges``. Setting ``mode="kmer"`` (or ``"exact"``) explicitly reverts to hard
+        discrete one-hot node/edge subgraph counts (the exact k-mer/subgraph limit).
     """
     if k not in (2, 3):
         raise ValueError("soft_graph_pwm_scores supports k=2 or k=3")
+    if mode not in ("pwm", "kmer", "exact"):
+        raise ValueError(f"mode must be 'pwm', 'kmer', or 'exact', got {mode!r}")
     g = np.asarray(gamma, dtype=np.float64)
     W = np.asarray(W_edges, dtype=np.float64)
     K, V = g.shape
@@ -232,6 +238,11 @@ def soft_graph_pwm_scores(gamma, W_edges, motif_keys, k, normalize=True):
         return np.zeros(0, dtype=np.float64)
     if W.shape[:2] != (K, K):
         raise ValueError(f"W_edges shape {W.shape} incompatible with K={K}")
+    if mode in ("kmer", "exact"):
+        g_hard = np.zeros_like(g)
+        g_hard[np.arange(K), np.argmax(g, axis=1)] = 1.0
+        g = g_hard
+        W = (W >= 0.5).astype(np.float64)
 
     eye_off = 1.0 - np.eye(K, dtype=np.float64)
     W_all = np.concatenate([eye_off[:, :, None], W], axis=2)  # index 0 = no edge constraint
