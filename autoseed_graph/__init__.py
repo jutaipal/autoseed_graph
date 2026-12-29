@@ -19,7 +19,8 @@ from .dyadic import (dyadic_shell_graph, permute_fibers, is_homotypic_local, fil
                      soft_graph_pwm_scores, screen_dyadic_motifs)
 from .layer_cake import (cmi_screen_binary, cmi_screen_multiclass, cmi_screen_gaussian,
                          layer_cake_fit_binary, layer_cake_fit_multiclass, layer_cake_fit_gaussian,
-                         crystal_fluid_mdl_gate)
+                         crystal_fluid_mdl_gate, hypersphere_denoise_1edit,
+                         compress_feature_hypersphere)
 from .hierarchical_pwm import (fit_hierarchical_pwm, predict_hierarchical_pwm,
                                transform_hierarchical_pwm, huddinge_local_maxima_1d,
                                grow_monomer_pwm, score_monomer_pwm,

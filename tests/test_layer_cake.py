@@ -293,3 +293,54 @@ def test_layer_cake_edge_cases():
     assert fit_m["n_layers"] == 0 and fit_m["active_ids"] == []
 
 
+def test_hypersphere_denoise_and_feature_compression():
+    """Verifies conformal soft-thresholded hypersphere denoising (Part 9 Lean 4 proofs):
+    1. Low-D high-B_1 pure noise 1-edit ball: raw mean subtraction leaks massive +sqrt(B_1)
+       noise, whereas conformal hypersphere soft-thresholding pushes 100% of noise to exact 0.0!
+    2. High-D degenerate motif + colliding separate peak: recovers ONLY the true degenerate
+       1-edit variants while zeroing noise AND excluding the colliding separate peak.
+    3. PWM flank compression (`compress_feature_hypersphere`): pushes pure-noise flanking
+       positions to exact 0.0 while preserving core + degenerate signal positions."""
+    rng = np.random.default_rng(2026)
+
+    # 1. Low-D dense pure-noise 1-edit hypersphere (B_1 = 400 counts/neighbor, M = 30 neighbors!)
+    R, M, B1 = 79, 30, 400
+    nulls_lowd = rng.poisson(B1, size=(R, M)).astype(np.float64)
+    obs_pure_noise = rng.poisson(B1, size=M).astype(np.float64)
+    d_noise = ag.hypersphere_denoise_1edit(obs_pure_noise, nulls_lowd, alpha=0.05)
+    assert d_noise["raw_mean_leaked_mass"] > 100.0, "Raw mean subtraction must leak huge sqrt(B_1) noise"
+    assert d_noise["denoised_mass"] == 0.0 and d_noise["surviving_ids"] == [], (
+        f"Conformal hypersphere must push pure noise to exact 0, got {d_noise}"
+    )
+
+    # 2. High-D degenerate motif + colliding separate peak (id=7 is a separate peak!)
+    nulls_hid = rng.poisson(2.0, size=(R, 24)).astype(np.float64)
+    obs_sig = rng.poisson(2.0, size=24).astype(np.float64)
+    obs_sig[2] += 35.0   # true degenerate mutant 1
+    obs_sig[11] += 28.0  # true degenerate mutant 2
+    obs_sig[7] += 50.0   # colliding separate local-max peak!
+    sep_mask = np.zeros(24, dtype=bool)
+    sep_mask[7] = True
+    d_sig = ag.hypersphere_denoise_1edit(obs_sig, nulls_hid, is_separate_peak=sep_mask, alpha=0.05)
+    assert set(d_sig["surviving_ids"]) == {2, 11}, f"Expected exact {{2, 11}}, got {d_sig['surviving_ids']}"
+
+    # 3. General feature compression: 10-bp PWM with 6 strong core cols + 4 pure-noise flanks
+    pwm = rng.normal(0.0, 0.08, size=(4, 10))
+    pwm[:, 2:8] += np.array([
+        [1.4, -0.5, -0.5, -0.4],
+        [-0.5, 1.4, -0.5, -0.4],
+        [0.7, 0.7, -0.7, -0.7],
+        [-0.5, -0.5, 1.4, -0.4],
+        [-0.5, -0.5, -0.4, 1.4],
+        [1.2, -0.4, -0.4, -0.4],
+    ]).T
+    null_pwms = rng.normal(0.0, 0.08, size=(79, 4, 10))
+    comp = ag.compress_feature_hypersphere(pwm, null_values=null_pwms, alpha=0.05, mode="l1_soft")
+    # All 4 pure-noise flanking columns (0, 1, 8, 9) must be pushed to exact 0.0!
+    assert np.all(comp["compressed"][:, [0, 1, 8, 9]] == 0.0), "Noise flanks not pushed to exact zero!"
+    # All 6 core columns must survive!
+    assert np.all(np.any(comp["nonzero_mask"][:, 2:8], axis=0)), "Core motif columns lost!"
+    assert comp["compression_ratio"] < 0.65
+
+
+

@@ -930,3 +930,137 @@ def crystal_fluid_mdl_gate(
         blend_val_bits=round(best_bits, 2),
         net_val_mdl_gain_bits=round(net_gain, 2),
     )
+
+
+def hypersphere_denoise_1edit(
+    obs_counts: np.ndarray,
+    null_counts: np.ndarray,
+    is_separate_peak: Optional[np.ndarray] = None,
+    alpha: float = 0.05,
+) -> Dict[str, object]:
+    """Conformal soft-thresholded 1-edit hypersphere subtraction ("pushing out noise").
+
+    Unlike raw mean-hypersphere subtraction ``max(0, obs - mean(null))`` — which leaks
+    rectified ``+sqrt(B_1)`` noise fluctuations in low-dimensional dense spaces — this
+    operator subtracts the Feature-Keeper mean PLUS the exact conformal ``(1 - alpha)``
+    upper noise-shell radius across the 1-edit hypersphere:
+        ``denoised_m = max(0, (obs_m - bg_m) - tau_m)``.
+    Any neighbor flagged in ``is_separate_peak`` (colliding separate local maximum) is
+    also zeroed out so distinct motifs in crowded low-D spaces are never merged.
+    """
+    obs = np.asarray(obs_counts, dtype=np.float64).ravel()
+    nulls = np.asarray(null_counts, dtype=np.float64)
+    if nulls.ndim != 2 or nulls.shape[1] != len(obs):
+        raise ValueError(f"null_counts must have shape (R, {len(obs)}), got {nulls.shape}")
+    R, M = nulls.shape
+    if M == 0:
+        z = np.zeros(0, dtype=np.float64)
+        return dict(
+            denoised_counts=z, surviving_ids=[], tau_shell=z,
+            n_zeroed=0, raw_mean_leaked_mass=0.0, denoised_mass=0.0,
+        )
+
+    bg_mean = np.mean(nulls, axis=0)
+    bg_sd = np.maximum(np.std(nulls, axis=0), 1e-6)
+    excess = obs - bg_mean
+
+    # Standardized conformal max across the 1-edit hypersphere (handles heterogeneous bg rates)
+    null_z = (nulls - bg_mean[None, :]) / bg_sd[None, :]
+    null_max_z = np.max(null_z, axis=1)
+    s_z = np.sort(null_max_z)
+    q_idx = min(R - 1, max(0, int(math.ceil((R + 1) * (1.0 - alpha))) - 1))
+    z_tau = max(0.0, float(s_z[q_idx]))
+    tau_shell = z_tau * bg_sd
+
+    denoised = np.maximum(0.0, excess - tau_shell)
+    if is_separate_peak is not None:
+        sep = np.asarray(is_separate_peak, dtype=bool).ravel()
+        if len(sep) != M:
+            raise ValueError(f"is_separate_peak length {len(sep)} != {M}")
+        denoised = np.where(sep, 0.0, denoised)
+
+    surviving = [int(i) for i in np.where(denoised > 0.0)[0]]
+    raw_clamped = np.maximum(0.0, excess)
+    return dict(
+        denoised_counts=denoised,
+        surviving_ids=surviving,
+        tau_shell=tau_shell,
+        z_tau=round(z_tau, 4),
+        n_zeroed=int(M - len(surviving)),
+        raw_mean_leaked_mass=round(float(np.sum(raw_clamped)), 4),
+        denoised_mass=round(float(np.sum(denoised)), 4),
+    )
+
+
+def compress_feature_hypersphere(
+    values: np.ndarray,
+    null_values: Optional[np.ndarray] = None,
+    se: Optional[np.ndarray] = None,
+    alpha: float = 0.05,
+    mode: str = "l1_soft",
+) -> Dict[str, object]:
+    """Universal conformal hypersphere noise-push-out compressor for any extracted feature
+    tensor (PWM log-odds matrix, Layer-Cake weight vector, or prototype deviation vector).
+
+    - ``mode='l1_soft'`` (default): coordinate-wise soft-thresholding
+      ``sign(v_i) * max(0, |v_i| - tau_i)`` — pushes noise flanks/weights to exact ``0.0``.
+    - ``mode='l2_ball'``: isotropic L2-hypersphere block shrinkage
+      ``max(0, 1 - tau / ||v||_2) * v``.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    orig_shape = arr.shape
+    flat = arr.ravel()
+    D = len(flat)
+    if D == 0:
+        return dict(compressed=arr.copy(), nonzero_mask=np.zeros(orig_shape, dtype=bool),
+                    n_zeroed=0, compression_ratio=1.0, tau=0.0)
+
+    if null_values is not None:
+        nv = np.asarray(null_values, dtype=np.float64).reshape(-1, D)
+        R = nv.shape[0]
+        q_idx = min(R - 1, max(0, int(math.ceil((R + 1) * (1.0 - alpha))) - 1))
+        if mode == "l2_ball":
+            norms = np.sort(np.linalg.norm(nv, axis=1))
+            tau = float(norms[q_idx])
+            v_norm = float(np.linalg.norm(flat))
+            scale = max(0.0, 1.0 - tau / max(v_norm, 1e-12)) if v_norm > 0 else 0.0
+            comp = flat * scale
+        elif mode == "l1_soft":
+            sd = np.maximum(np.std(nv, axis=0), 1e-8)
+            max_abs_z = np.sort(np.max(np.abs(nv) / sd[None, :], axis=1))
+            z_tau = float(max_abs_z[q_idx])
+            tau_vec = z_tau * sd
+            comp = np.sign(flat) * np.maximum(0.0, np.abs(flat) - tau_vec)
+            tau = float(np.mean(tau_vec))
+        else:
+            raise ValueError(f"Unknown mode={mode!r}; expected 'l1_soft' or 'l2_ball'")
+    elif se is not None:
+        se_flat = np.asarray(se, dtype=np.float64).ravel()
+        if len(se_flat) == 1:
+            se_flat = np.full(D, float(se_flat[0]), dtype=np.float64)
+        z_univ = math.sqrt(2.0 * math.log(max(2.0, float(D)) / max(alpha, 1e-6)))
+        if mode == "l2_ball":
+            tau = z_univ * float(np.linalg.norm(se_flat)) / math.sqrt(float(D))
+            v_norm = float(np.linalg.norm(flat))
+            scale = max(0.0, 1.0 - tau / max(v_norm, 1e-12)) if v_norm > 0 else 0.0
+            comp = flat * scale
+        elif mode == "l1_soft":
+            tau_vec = z_univ * se_flat
+            comp = np.sign(flat) * np.maximum(0.0, np.abs(flat) - tau_vec)
+            tau = float(np.mean(tau_vec))
+        else:
+            raise ValueError(f"Unknown mode={mode!r}; expected 'l1_soft' or 'l2_ball'")
+    else:
+        raise ValueError("Must provide either `null_values` or `se` to calibrate the noise hypersphere.")
+
+    comp_arr = comp.reshape(orig_shape)
+    nz = np.abs(comp_arr) > 0.0
+    n_zeroed = int(D - np.sum(nz))
+    return dict(
+        compressed=comp_arr,
+        nonzero_mask=nz,
+        n_zeroed=n_zeroed,
+        n_nonzero=int(np.sum(nz)),
+        compression_ratio=round(float(np.sum(nz)) / float(D), 4),
+        tau=round(float(tau), 4),
+    )
