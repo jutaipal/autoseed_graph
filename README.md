@@ -69,11 +69,12 @@ Around this core:
   core in the data, how many nodes fill that role, and compares the number of cores with at least n
   such nodes with the null graphs, for every n. A role tied to a single core node (one TF and its n
   targets) is not reported: it measures a node's degree, which the nulls keep.
-- **Dyadic gapped graphs & soft Graph-PWM scoring** (`dyadic_shell_graph`, `screen_dyadic_motifs`,
-  `filter_homotypic`, `soft_graph_pwm_scores`): constructs purely geometric isometric $\log_2$
-  dyadic-shell graphs (1D beat/bp lags or $d$-D radial shells) for exact `permuted_labels` spatial
-  null calibration, filters trivial 1-hop homotypic smoothness repeats, and scores discovered
-  `k = 2, 3` motifs via additive soft matrix-trace contractions.
+- **Dyadic gapped graphs & soft Graph-PWM scoring** (`dyadic_shell_graph`, `permute_fibers`,
+  `screen_dyadic_motifs`, `filter_homotypic`, `soft_graph_pwm_scores`): constructs isometric $\log_2$
+  dyadic-shell graphs (1D beat/bp lags or $d$-D radial/fiber shells) with exact `permuted_labels` or
+  $SE(d)$ fiber-permutation (`(label, frame)`) spatial null calibration, filters trivial 1-hop
+  homotypic smoothness repeats, and scores discovered `k = 2, 3` motifs via additive soft
+  matrix-trace contractions.
 - **Collapsing twins** (`collapse_twins`): nodes with the same label and identical labelled neighbours
   (genes of one operon, or all targets of a TF that have no other regulator) are merged into one node
   with a multiplicity before mining, so motifs describe distinct building blocks rather than copies.

@@ -15,7 +15,7 @@ from .shoulders import (screen_motifs, empirical_null_stats, StreamingNullStats,
                         edit_neighbours, parallel_squares, graph_pwm, graph_pwms,
                         core_extensions, graph_attachment_rates, motif_families)
 from .pwm_grow import grow_pwm
-from .dyadic import (dyadic_shell_graph, is_homotypic_local, filter_homotypic,
+from .dyadic import (dyadic_shell_graph, permute_fibers, is_homotypic_local, filter_homotypic,
                      soft_graph_pwm_scores, screen_dyadic_motifs)
 
 try:  # C/OpenMP core, built at install time (setup.py); optional

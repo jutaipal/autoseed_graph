@@ -24,9 +24,38 @@ from .graph_motifs import count_fragments as _py_count_fragments, permuted_label
 from .shoulders import StreamingNullStats, screen_motifs
 
 
+def _normalize_frames(frames, K, dim):
+    """Convert 2D scalar angles (K,) or d-D vectors (K, d) to unit vectors (K, d)."""
+    arr = np.asarray(frames, dtype=np.float64)
+    if arr.ndim == 1:
+        if len(arr) != K:
+            raise ValueError(f"frames length {len(arr)} != K={K}")
+        if dim != 2:
+            raise ValueError("1D angle array frames requires 2D coordinates")
+        return np.column_stack([np.cos(arr), np.sin(arr)])
+    if arr.shape != (K, dim):
+        raise ValueError(f"frames shape {arr.shape} != ({K}, {dim})")
+    nrm = np.linalg.norm(arr, axis=1, keepdims=True)
+    return np.where(nrm > 1e-12, arr / np.maximum(nrm, 1e-12), 0.0)
+
+
+def _fiber_edge_label(shell_idx, f_u, f_v, angle_bins=3, axial=True):
+    """SE(d)-invariant edge label combining purely geometric shell index and fiber angle."""
+    dot = float(np.dot(f_u, f_v))
+    if axial:
+        ang = math.acos(min(1.0, max(0.0, abs(dot))))  # [0, pi/2]
+        frac = ang / (0.5 * math.pi)
+    else:
+        ang = math.acos(min(1.0, max(-1.0, dot)))       # [0, pi]
+        frac = ang / math.pi
+    ab = min(angle_bins - 1, max(0, int(math.floor(frac * angle_bins))))
+    return (int(shell_idx) - 1) * int(angle_bins) + ab + 1
+
+
 def dyadic_shell_graph(coords, labels, shells=(1.0, 2.0, 4.0), r0=1.0, k_per_shell=2,
-                       directed_time=False, band=0.5, label_attr="label", edge_label="shell"):
-    """Build a purely geometric dyadic multi-hop directed graph from node coordinates.
+                       directed_time=False, band=0.5, label_attr="label", edge_label="shell",
+                       frames=None, angle_bins=3, axial=True):
+    """Build a geometric dyadic multi-hop directed graph from node coordinates.
 
     Parameters
     ----------
@@ -42,6 +71,15 @@ def dyadic_shell_graph(coords, labels, shells=(1.0, 2.0, 4.0), r0=1.0, k_per_she
         closest to exact shell center in 1D).
     directed_time : bool
         If True (for 1D causal sequences/music), only add forward edges ``coords[j] > coords[i]``.
+    frames : array-like of shape (K,) or (K, d), optional
+        Optional local node orientation frames (2D angles in radians or d-D vectors).
+        Stored as node fiber ``_frame`` so ``permute_fibers`` / ``screen_dyadic_motifs``
+        permute ``(label, frame)`` jointly and recompute SE(d)-invariant edge angles,
+        preserving exact null exchangeability without losing angular geometry.
+    angle_bins : int
+        Number of relative-angle bins per shell when ``frames`` is provided.
+    axial : bool
+        If True, treat frames modulo 180 degrees (undirected bars/ridges); else full 360 deg.
     """
     pts = np.asarray(coords, dtype=np.float64)
     if pts.ndim == 1:
@@ -51,10 +89,17 @@ def dyadic_shell_graph(coords, labels, shells=(1.0, 2.0, 4.0), r0=1.0, k_per_she
         raise ValueError(f"coords length {K} != labels length {len(labels)}")
     if r0 <= 0.0:
         raise ValueError("r0 must be positive")
+    f_unit = _normalize_frames(frames, K, dim) if frames is not None else None
 
     G = nx.DiGraph()
+    if f_unit is not None:
+        G.graph["_angle_bins"] = int(angle_bins)
+        G.graph["_axial"] = bool(axial)
     for i in range(K):
-        G.add_node(i, **{label_attr: int(labels[i])})
+        attrs = {label_attr: int(labels[i])}
+        if f_unit is not None:
+            attrs["_frame"] = f_unit[i]
+        G.add_node(i, **attrs)
 
     diff = pts[None, :, :] - pts[:, None, :]  # (K, K, d): vec i -> j
     dist = np.sqrt((diff * diff).sum(axis=-1))
@@ -85,8 +130,60 @@ def dyadic_shell_graph(coords, labels, shells=(1.0, 2.0, 4.0), r0=1.0, k_per_she
             else:
                 chosen = cands
             for j in chosen:
-                G.add_edge(i, int(j), **{edge_label: int(s_idx)})
+                ji = int(j)
+                if f_unit is not None:
+                    el = _fiber_edge_label(s_idx, f_unit[i], f_unit[ji],
+                                           angle_bins=angle_bins, axial=axial)
+                    G.add_edge(i, ji, **{edge_label: el, "_shell": int(s_idx)})
+                else:
+                    G.add_edge(i, ji, **{edge_label: int(s_idx)})
     return G
+
+
+def permute_fibers(G, seed=0, label="label", edge_label="shell",
+                   angle_bins=None, axial=None, stratum=None):
+    """Exact SE(d) fiber-permutation null: keeps base manifold geometry (topology and
+    ``_shell``) fixed while uniformly permuting each node's fiber ``(label, _frame)``
+    within each stratum and recomputing relative-angle edge labels.
+
+    Unlike naive ``permuted_labels`` with frozen angular edge labels (which leaks content
+    into the fixed edges and destroys null exchangeability), permuting ``(label, _frame)``
+    jointly yields exact null exchangeability AND full SE(d) angular shape sensitivity.
+    """
+    rng = np.random.default_rng(int(seed))
+    ab = int(angle_bins if angle_bins is not None else G.graph.get("_angle_bins", 3))
+    ax = bool(axial if axial is not None else G.graph.get("_axial", True))
+
+    groups = {}
+    for u in G.nodes():
+        key = stratum(u) if stratum is not None else 0
+        groups.setdefault(key, []).append(u)
+
+    new_lab = {}
+    new_frm = {}
+    for nodes in groups.values():
+        perm = rng.permutation(len(nodes))
+        for dst_u, src_idx in zip(nodes, perm):
+            src_u = nodes[int(src_idx)]
+            new_lab[dst_u] = G.nodes[src_u][label]
+            new_frm[dst_u] = G.nodes[src_u]["_frame"]
+
+    H = nx.DiGraph()
+    H.graph["_angle_bins"] = ab
+    H.graph["_axial"] = ax
+    for u, data in G.nodes(data=True):
+        d_out = dict(data)
+        d_out[label] = new_lab[u]
+        d_out["_frame"] = new_frm[u]
+        H.add_node(u, **d_out)
+    for u, v, data in G.edges(data=True):
+        d_out = dict(data)
+        s_idx = int(data.get("_shell", data[edge_label]))
+        d_out[edge_label] = _fiber_edge_label(s_idx, new_frm[u], new_frm[v],
+                                              angle_bins=ab, axial=ax)
+        d_out["_shell"] = s_idx
+        H.add_edge(u, v, **d_out)
+    return H
 
 
 def is_homotypic_local(key, local_edge_labels=(1,)):
@@ -165,24 +262,46 @@ def soft_graph_pwm_scores(gamma, W_edges, motif_keys, k, normalize=True):
 
 
 def screen_dyadic_motifs(graphs, k, n_null=39, alpha=0.05, min_count=4,
-                         local_edge_labels=(1,), strata_cuts=(16,),
+                         local_edge_labels=None, strata_cuts=(16,),
                          label="label", edge_label="shell", swaps_per_node=3,
                          tol=None, seed=0):
-    """Screen pooled dyadic graphs against within-graph ``permuted_labels`` spatial nulls.
+    """Screen pooled dyadic graphs against exact within-graph spatial nulls.
+
+    If graphs carry node orientation fibers ``_frame`` (created via
+    ``dyadic_shell_graph(..., frames=...)``), null replicates use ``permute_fibers``
+    (permuting ``(label, _frame)`` jointly and recomputing SE(d)-invariant edge angles);
+    otherwise they use ``permuted_labels``.
 
     Returns the ``screen_motifs`` result dict augmented with ``selected_non_homotypic``
     and ``n_homotypic_filtered``.
     """
     from . import fastmotifs as _fm
 
+    has_frames = bool(graphs) and all(
+        "_frame" in data for G in graphs for _, data in G.nodes(data=True)
+    )
+    angle_bins = int(graphs[0].graph.get("_angle_bins", 3)) if has_frames else 1
+    axial = bool(graphs[0].graph.get("_axial", True)) if has_frames else True
+    if local_edge_labels is None:
+        local_edge_labels = tuple(range(1, angle_bins + 1)) if has_frames else (1,)
+
     U = nx.DiGraph()
+    if has_frames:
+        U.graph["_angle_bins"] = angle_bins
+        U.graph["_axial"] = axial
     offset = 0
     for gid, G in enumerate(graphs):
         node_map = {u: offset + idx for idx, u in enumerate(G.nodes())}
         for u, data in G.nodes(data=True):
-            U.add_node(node_map[u], **{label: data[label], "_gid": gid})
+            attrs = {label: data[label], "_gid": gid}
+            if has_frames:
+                attrs["_frame"] = data["_frame"]
+            U.add_node(node_map[u], **attrs)
         for u, v, data in G.edges(data=True):
-            U.add_edge(node_map[u], node_map[v], **{edge_label: data[edge_label]})
+            eattrs = {edge_label: data[edge_label]}
+            if has_frames:
+                eattrs["_shell"] = int(data.get("_shell", 1))
+            U.add_edge(node_map[u], node_map[v], **eattrs)
         offset += len(node_map)
 
     def _count(H, mc):
@@ -196,8 +315,13 @@ def screen_dyadic_motifs(graphs, k, n_null=39, alpha=0.05, min_count=4,
     st.add_row(0, obs)
     stratum_fn = lambda u: U.nodes[u]["_gid"]
     for r in range(1, n_null + 1):
-        H = permuted_labels(U, swaps_per_node=swaps_per_node, tol=tol,
-                            seed=int(seed) + 100 * k + r, label=label, stratum=stratum_fn)
+        r_seed = int(seed) + 100 * k + r
+        if has_frames:
+            H = permute_fibers(U, seed=r_seed, label=label, edge_label=edge_label,
+                               angle_bins=angle_bins, axial=axial, stratum=stratum_fn)
+        else:
+            H = permuted_labels(U, swaps_per_node=swaps_per_node, tol=tol,
+                                seed=r_seed, label=label, stratum=stratum_fn)
         st.add_row(r, _count(H, 1))
     stats = st.finalize()
     res = screen_motifs(obs, stats=stats, alpha=alpha, min_count=min_count,
@@ -205,4 +329,5 @@ def screen_dyadic_motifs(graphs, k, n_null=39, alpha=0.05, min_count=4,
     sel_het = filter_homotypic(res["selected"], local_edge_labels=local_edge_labels)
     res["selected_non_homotypic"] = sel_het
     res["n_homotypic_filtered"] = len(res["selected"]) - len(sel_het)
+    res["null_mode"] = "permute_fibers" if has_frames else "permuted_labels"
     return res
