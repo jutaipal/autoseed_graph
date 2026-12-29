@@ -1,0 +1,180 @@
+{
+  "runtime_sec": 117.3,
+  "device": "cuda",
+  "part_a_exact_math_synthetic": {
+    "unsupervised": {
+      "test_auc": 0.882,
+      "test_nll": 0.4593,
+      "weights": [
+        -0.178,
+        -0.503,
+        -7.006,
+        1.68
+      ],
+      "centers": [
+        [
+          -0.269,
+          -0.168
+        ],
+        [
+          0.391,
+          1.306
+        ],
+        [
+          -0.955,
+          0.06
+        ],
+        [
+          0.875,
+          -0.089
+        ]
+      ]
+    },
+    "marginal_independent": {
+      "test_auc": 0.8603,
+      "test_nll": 0.4958,
+      "weights": [
+        -1.627,
+        -1.627,
+        -1.627,
+        2.463
+      ],
+      "centers": [
+        [
+          -0.59,
+          0.096
+        ],
+        [
+          -0.59,
+          0.096
+        ],
+        [
+          -0.59,
+          0.096
+        ],
+        [
+          0.722,
+          0.091
+        ]
+      ]
+    },
+    "joint_prediction_guided": {
+      "test_auc": 0.9272,
+      "test_nll": 0.3443,
+      "weights": [
+        -0.983,
+        -2.969,
+        -10.22,
+        6.013
+      ],
+      "centers": [
+        [
+          -0.837,
+          -1.648
+        ],
+        [
+          0.742,
+          1.188
+        ],
+        [
+          -1.793,
+          0.424
+        ],
+        [
+          1.84,
+          2.822
+        ]
+      ],
+      "max_stationary_grad_norm": 9.4e-05,
+      "mean_center_shift_L2": 1.4841,
+      "mean_cos_sim_theory_vs_actual_move": 0.3609,
+      "same_sign_dist_unsup_vs_joint": [
+        1.391,
+        2.725
+      ],
+      "rare_mode_dist_unsup_marg_joint": [
+        1.926,
+        1.723,
+        1.685
+      ]
+    }
+  },
+  "part_b_real_vision_oxford_pets": {
+    "frozen_unsupervised_dense_ur_autoseed": {
+      "val": {
+        "auc": 0.7805,
+        "acc": 0.7233,
+        "nll": 0.5269,
+        "cat85": 0.0267
+      },
+      "test_clean": {
+        "auc": 0.6118,
+        "acc": 0.6683,
+        "nll": 0.6473,
+        "cat85": 0.0433,
+        "sphynx_recall": 0.31,
+        "sphynx_cat85": 0.11
+      },
+      "test_rot90": {
+        "auc": 0.6189,
+        "acc": 0.6617,
+        "nll": 0.6424,
+        "cat85": 0.04
+      },
+      "rot90_logit_r": 0.9741
+    },
+    "independent_marginal_shifted_peaks": {
+      "val": {
+        "auc": 0.7769,
+        "acc": 0.7267,
+        "nll": 0.5288,
+        "cat85": 0.025
+      },
+      "test_clean": {
+        "auc": 0.6111,
+        "acc": 0.6683,
+        "nll": 0.6489,
+        "cat85": 0.0433,
+        "sphynx_recall": 0.31,
+        "sphynx_cat85": 0.11
+      },
+      "test_rot90": {
+        "auc": 0.6177,
+        "acc": 0.6683,
+        "nll": 0.6443,
+        "cat85": 0.0433
+      },
+      "rot90_logit_r": 0.9739
+    },
+    "joint_prediction_guided_ur_autoseed": {
+      "val": {
+        "auc": 0.806,
+        "acc": 0.715,
+        "nll": 0.5118,
+        "cat85": 0.0167
+      },
+      "test_clean": {
+        "auc": 0.6485,
+        "acc": 0.6667,
+        "nll": 0.6186,
+        "cat85": 0.0333,
+        "sphynx_recall": 0.26,
+        "sphynx_cat85": 0.14
+      },
+      "test_rot90": {
+        "auc": 0.6505,
+        "acc": 0.6683,
+        "nll": 0.618,
+        "cat85": 0.0433
+      },
+      "rot90_logit_r": 0.9779,
+      "mean_prototype_shift_L2": 1.2708,
+      "mean_edge_center_shift_L2": 0.5678,
+      "mean_cos_sim_residual_grad_vs_move": -0.0425,
+      "prototype_pairwise_dist_before_after": [
+        4.735,
+        5.006
+      ]
+    }
+  }
+}
