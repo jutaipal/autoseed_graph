@@ -7,7 +7,7 @@ graphs (graph_motifs; C/OpenMP core in fastmotifs).
 """
 __version__ = "0.1.7"
 
-from . import kmer_nd, graph_motifs, shoulders, pwm_grow, dyadic
+from . import kmer_nd, graph_motifs, shoulders, pwm_grow, dyadic, layer_cake
 from .graph_motifs import (canonical, count_fragments, local_maxima, grow, randomized,
                            randomized_reciprocal, randomized_undirected, permuted_labels,
                            fragment_arrays, collapse_twins)
@@ -17,6 +17,8 @@ from .shoulders import (screen_motifs, empirical_null_stats, StreamingNullStats,
 from .pwm_grow import grow_pwm
 from .dyadic import (dyadic_shell_graph, permute_fibers, is_homotypic_local, filter_homotypic,
                      soft_graph_pwm_scores, screen_dyadic_motifs)
+from .layer_cake import (cmi_screen_binary, cmi_screen_multiclass,
+                         layer_cake_fit_binary, crystal_fluid_mdl_gate)
 
 try:  # C/OpenMP core, built at install time (setup.py); optional
     from . import fastmotifs
