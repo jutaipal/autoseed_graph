@@ -82,4 +82,56 @@ res = ag.screen_dyadic_motifs(graphs, k=2, n_null=39, alpha=0.05, min_count=10,
 sel_keys = [r["key"] for r in res["selected_non_homotypic"]]
 planted_gapped = ((0, 1), (0, 2, 0, 0))
 assert planted_gapped in sel_keys, f"planted gapped motif not recovered; got {sel_keys[:5]}"
+
+# 5. SE(d) Fiber-Permutation Exchangeability (2D orthogonal corner + exact O(2) invariance!)
+# 5a. Exact O(2) rotational invariance of fiber-labeled dyadic edge labels
+pts_grid = np.array([(x, y) for y in range(4) for x in range(4)], dtype=float)
+thetas_grid = rng.uniform(0, math.pi, size=16)
+labs_grid = rng.integers(0, 4, size=16).tolist()
+G_f1 = ag.dyadic_shell_graph(pts_grid, labs_grid, shells=(1.0, 2.0), r0=1.0, k_per_shell=2,
+                             band=0.25, frames=thetas_grid, angle_bins=3, axial=True)
+# Rotate BOTH coordinates and frames by +90 degrees
+pts_rot = np.column_stack([-pts_grid[:, 1], pts_grid[:, 0]])
+thetas_rot = (thetas_grid + 0.5 * math.pi) % math.pi
+G_f2 = ag.dyadic_shell_graph(pts_rot, labs_grid, shells=(1.0, 2.0), r0=1.0, k_per_shell=2,
+                             band=0.25, frames=thetas_rot, angle_bins=3, axial=True)
+# Edge label distribution per (u, v) on shared edges must be identical under exact 90 deg rotation
+common_e = set(G_f1.edges()) & set(G_f2.edges())
+assert len(common_e) > 0
+for u, v in common_e:
+    assert G_f1[u][v]["shell"] == G_f2[u][v]["shell"], "SE(2) rotation broke fiber edge label"
+
+# 5b. Planted 90-degree orthogonal corner (same node labels 0-1 also appear parallel at random,
+#     so radial-only shell screening cannot isolate the angular corner, whereas permute_fibers DOES!)
+corner_graphs = []
+for g in range(36):
+    labs = rng.integers(0, 5, size=16).tolist()
+    th = rng.uniform(0, math.pi, size=16)
+    # Plant 4 orthogonal (label 0 <-> label 1, dtheta = pi/2 -> angle_bin 2 -> shell1 edge label 3)
+    for row in range(4):
+        u, v = row * 4 + 0, row * 4 + 1
+        labs[u], labs[v] = 0, 1
+        base_a = rng.uniform(0, math.pi)
+        th[u] = base_a
+        th[v] = (base_a + 0.5 * math.pi) % math.pi
+    corner_graphs.append(ag.dyadic_shell_graph(
+        pts_grid, labs, shells=(1.0, 2.0), r0=1.0, k_per_shell=4,
+        band=0.2, frames=th, angle_bins=3, axial=True,
+    ))
+res_f = ag.screen_dyadic_motifs(corner_graphs, k=2, n_null=39, alpha=0.05, min_count=10,
+                                strata_cuts=(16,), seed=7)
+assert res_f["null_mode"] == "permute_fibers"
+sel_f = [r["key"] for r in res_f["selected_non_homotypic"]]
+# Orthogonal shell-1 edge label is 3 (1=parallel, 2=angled, 3=orthogonal)
+assert any(3 in key[1] and set(key[0]) == {0, 1} for key in sel_f), (
+    f"planted 90-deg orthogonal fiber corner not recovered; got {sel_f[:5]}"
+)
+
+# 5c. Pure null calibration: on fiber-scrambled graphs, permute_fibers gives 0/low false positives
+null_graphs = [ag.permute_fibers(G, seed=1000 + i) for i, G in enumerate(corner_graphs)]
+res_null = ag.screen_dyadic_motifs(null_graphs, k=2, n_null=39, alpha=0.05, min_count=10,
+                                   strata_cuts=(16,), seed=9)
+assert len(res_null["selected_non_homotypic"]) <= 1, (
+    f"unexpected false positives on exact fiber-scrambled null: {res_null['selected_non_homotypic']}"
+)
 print("check_dyadic: ALL OK")
