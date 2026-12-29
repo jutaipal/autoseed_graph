@@ -1,0 +1,12 @@
+# autoseed_graph — Curated Samples (`samples` branch)
+
+Curated creative and diagnostic samples across modalities generated or audited with
+`autoseed_graph`, Scale-Hierarchy, and Adversarial Self-Extraction (ASE).
+
+## Structure
+
+- [`text/`](text/) — Literary style, AI-vs-human forensics, and ASE/Autoseed-guided prose & poetry samples
+  1. [`01_charge_of_the_six_hundred_seeds_kipling.md`](text/01_charge_of_the_six_hundred_seeds_kipling.md) — Kipling-style ballad on the campaign to self-abstract (scored live against Project Gutenberg Kipling, Austen, Brontës, Hemingway, and Zero-AI Mode-Collapse critics)
+  2. [`02_poe_ase_hemingway_and_austen_samples.md`](text/02_poe_ase_hemingway_and_austen_samples.md) — Live Product-of-Experts (PoE) Stylometric-ASE + Autoseed guided generation (`Qwen/Qwen2.5-1.5B`) for Hemingway openings and Austen social scenes vs. unsteered base LM
+- [`music/`](music/) — Curated symbolic / concert-piano music samples (companion to branch `adversarial-music-abstractor`)
+- [`video/`](video/) — Curated video / spatiotemporal grid samples
