@@ -154,3 +154,52 @@ def test_general_alphabet_binary_and_pure_null():
     logits = ag.predict_hierarchical_pwm(m_bin, ints_g[300:])
     acc = float(np.mean((logits > 0.0) == (y_bin[300:] > 0.5)))
     assert acc > 0.90, f"Expected >90% binary acc on planted non-DNA alphabet, got {acc:.3f}"
+
+
+def test_count_space_hypersphere_subtraction_eliminates_null_f03_and_preserves_signal():
+    """Verify count-space matched-background hypersphere subtraction BEFORE log:
+    1. Eliminates the F03 seed-conditioning artifact on pure random DNA (exact 0.0 PWM);
+    2. Zeros pure-noise flanking columns while preserving strong planted motif core entries;
+    3. Audits ``space == 'count'`` inside ``fit_hierarchical_pwm`` without post-log shrinkage."""
+    rng = np.random.default_rng(123)
+    # 1. Pure uniform null DNA: raw grow_monomer_pwm creates a >1.5 nat F03 artifact;
+    #    matched-background count-space subtraction pushes 100% of entries to exact 0.0.
+    null_ints = rng.integers(0, 4, size=(1500, 60), dtype=np.int32)
+    null_res = rng.standard_normal(1500)
+    seed_raw = 0 * 1024 + 1 * 256 + 2 * 64 + 3 * 16 + 0 * 4 + 1  # ACGTAC
+    pwm_null_raw = ag.grow_monomer_pwm(null_ints, null_res, seed_raw, k=6, alphabet_size=4, flank=2)
+    pwm_null_sub = ag.grow_monomer_pwm(
+        null_ints, null_res, seed_raw, k=6, alphabet_size=4, flank=2,
+        bg_subtract_scale=1.0, hypersphere_z=2.5,
+    )
+    assert float(np.max(np.abs(pwm_null_raw))) > 1.5, "Expected F03 seed artifact in raw unsubtracted PWM"
+    assert float(np.max(np.abs(pwm_null_sub))) == 0.0, f"Expected exact 0.0 on null DNA, got {np.max(np.abs(pwm_null_sub))}"
+
+    # 2. Planted 6-mer CACGTG with pure random flanks: flanks zeroed cleanly, core strongly preserved!
+    ints = rng.integers(0, 4, size=(800, 40), dtype=np.int32)
+    y = 0.2 * rng.standard_normal(800)
+    core = [1, 0, 1, 2, 3, 2]  # CACGTG
+    core_raw = sum(b * (4 ** (5 - j)) for j, b in enumerate(core))
+    for i in range(800):
+        if i % 2 == 0:
+            p = int(rng.integers(3, 31))
+            ints[i, p:p + 6] = core
+            y[i] += 2.5
+    pwm_sig = ag.grow_monomer_pwm(
+        ints, y - y.mean(), core_raw, k=6, alphabet_size=4, flank=2,
+        bg_subtract_scale=1.0, hypersphere_z=2.5,
+    )
+    flank_max = float(np.max(np.abs(np.vstack([pwm_sig[:2], pwm_sig[8:]]))))
+    core_diag = [float(pwm_sig[2 + j, b]) for j, b in enumerate(core)]
+    assert flank_max == 0.0, f"Expected pure-noise flanks zeroed to 0.0, got {flank_max}"
+    assert min(core_diag) > 0.9, f"Expected strong unbiased core log-odds >0.9, got {core_diag}"
+
+    # 3. End-to-end fit_hierarchical_pwm uses count-space hypersphere compression
+    m = ag.fit_hierarchical_pwm(
+        ints[:600], y[:600], ints[600:], y[600:],
+        mode="pwm", task="regression", alphabet_size=4, reverse_complement=True,
+        max_l1=3, max_l2_bipartite=0, max_l2_epistasis=0, max_l25_reextract=0,
+        hypersphere_compress_pwms=True, n_null=39, seed=7,
+    )
+    assert m["hypersphere_compression"] is not None
+    assert m["hypersphere_compression"]["space"] == "count"

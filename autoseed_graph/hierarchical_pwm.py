@@ -40,7 +40,6 @@ from .layer_cake import (
     _solve_binary_logistic,
     cmi_screen_binary,
     cmi_screen_gaussian,
-    compress_feature_hypersphere,
     crystal_fluid_mdl_gate,
 )
 
@@ -278,6 +277,66 @@ def _bg_frequencies(ints: np.ndarray, alphabet_size: int) -> np.ndarray:
     return np.maximum(cnt / max(cnt.sum(), 1.0), 1e-4)
 
 
+def _count_space_hypersphere_log_odds(
+    pfm_pos: np.ndarray,
+    pfm_bg: Optional[np.ndarray],
+    w2_pos: Optional[np.ndarray],
+    w2_bg: Optional[np.ndarray],
+    ratio_w: float,
+    bg: np.ndarray,
+    *,
+    pseudocount: float = 1.0,
+    bg_scale: float = 0.0,
+    z_shell: float = 0.0,
+    floor_frac: float = 0.15,
+) -> np.ndarray:
+    """Convert raw weighted counts to log-odds PWM with optional count-space
+    matched-background hypersphere subtraction *before* ``log``.
+
+    Subtracting the additive 0/1-mismatch background hypersphere ``B = bg_scale * ratio_w * pfm_bg``
+    and gating out coordinates inside the calibrated noise shell ``exc <= z_shell * sd_diff``
+    in count space:
+      1. Eliminates F03 seed-conditioning and flank-composition background artifacts before ``log``;
+      2. Keeps strong out-of-shell motif counts unbiased (avoiding post-log ``l1_soft`` shrinkage bias);
+      3. Maps dead/pure-noise columns (zero surviving excess) to exact ``0.0`` log-odds via a
+         background-proportional Dirichlet floor ``max(pc * A, floor_frac * col_exc) * bg``.
+    """
+    A = int(pfm_pos.shape[1])
+    if bg_scale <= 0.0 and z_shell <= 0.0:
+        pfm = pfm_pos + float(pseudocount)
+        probs = pfm / np.sum(pfm, axis=1, keepdims=True)
+        return np.clip(np.log(np.maximum(probs, 1e-4) / bg[None, :]), -4.0, 4.0).astype(np.float32)
+
+    assert pfm_bg is not None and w2_pos is not None and w2_bg is not None
+    scale_eff = float(bg_scale) * float(ratio_w)
+    B_mat = scale_eff * pfm_bg
+    sd_diff = np.sqrt(np.maximum(w2_pos + (scale_eff ** 2) * w2_bg, 1e-12))
+    exc = pfm_pos - B_mat
+    # Support-gated count-space push-out: exact 0 inside hit-rate noise shell, UNBIASED excess outside
+    exc_clean = np.where(exc > float(z_shell) * sd_diff, exc, 0.0)
+    col_exc_tot = np.sum(exc_clean, axis=1, keepdims=True)
+    # Within-column background hypersphere check: if a surviving column (e.g. an uninformative
+    # flank of a real motif) has counts indistinguishable from background composition
+    # ``col_exc_tot * bg``, push the entire column to exact ``bg`` (0.0 log-odds) without
+    # biasing any informative core column!
+    if z_shell > 0.0:
+        w2_col = np.sum(w2_pos, axis=1, keepdims=True)
+        col_bg_exp = col_exc_tot * bg[None, :]
+        col_bg_sd = np.sqrt(np.maximum(w2_col * bg[None, :] * (1.0 - bg[None, :]), 1e-12))
+        col_is_noise = np.all(np.abs(exc_clean - col_bg_exp) <= float(z_shell) * col_bg_sd, axis=1, keepdims=True)
+        exc_clean = np.where(col_is_noise, 0.0, exc_clean)
+        col_exc_tot = np.sum(exc_clean, axis=1, keepdims=True)
+    # Regularized bg-proportional floor:
+    # - col_exc_tot == 0 -> probs == bg -> exact 0.0 log-odds
+    # - col_exc_tot > 0  -> prevents depleted bases from saturating to the -4.0 hard clip
+    floor_mass = np.maximum(float(pseudocount) * float(A), float(floor_frac) * col_exc_tot)
+    pfm_clean = exc_clean + floor_mass * bg[None, :]
+    probs = pfm_clean / np.sum(pfm_clean, axis=1, keepdims=True)
+    pwm = np.clip(np.log(np.maximum(probs, 1e-4) / bg[None, :]), -4.0, 4.0)
+    pwm = np.where(np.abs(pwm) < 1e-7, 0.0, pwm)
+    return pwm.astype(np.float32)
+
+
 def grow_monomer_pwm(
     ints: np.ndarray,
     residual: np.ndarray,
@@ -288,11 +347,18 @@ def grow_monomer_pwm(
     reverse_complement: bool = True,
     max_mismatch: int = 1,
     pseudocount: float = 1.0,
-) -> np.ndarray:
+    bg_subtract_scale: float = 0.0,
+    hypersphere_z: float = 0.0,
+    return_counts: bool = False,
+):
     """Lift a deconvolved seed k-mer into a continuous ``(k + 2*flank, A)`` log-odds PWM.
 
     Collects all 0/1-mismatch instances across both strands (if ``reverse_complement=True``),
     weighted by the positive side of the signed residual aligned with the seed's correlation.
+    When ``bg_subtract_scale > 0`` or ``hypersphere_z > 0``, subtracts the matched empirical
+    0/1-mismatch background hypersphere (collected identically on complementary ``r_signed <= mean``
+    sequences) plus its calibrated noise shell **in count space before ``log``** (avoiding both
+    unsubtracted background contamination and post-log soft-shrinkage bias).
     """
     N, L = ints.shape
     W = k + 2 * flank
@@ -320,7 +386,21 @@ def grow_monomer_pwm(
     if float(seq_w.sum()) <= 1e-8:
         seq_w = np.ones(N, dtype=np.float64)
 
-    pfm = np.full((W, alphabet_size), float(pseudocount), dtype=np.float64)
+    need_bg = bool(return_counts or bg_subtract_scale > 0.0 or hypersphere_z > 0.0)
+    if need_bg:
+        seq_w_bg = np.where(r_signed <= float(np.mean(r_signed)), 1.0, 0.0)
+        if float(seq_w_bg.sum()) <= 1e-8:
+            seq_w_bg = np.ones(N, dtype=np.float64)
+        ratio_w = float(seq_w.sum()) / float(seq_w_bg.sum())
+        pfm_bg = np.zeros((W, alphabet_size), dtype=np.float64)
+        w2_pos = np.zeros((W, alphabet_size), dtype=np.float64)
+        w2_bg = np.zeros((W, alphabet_size), dtype=np.float64)
+    else:
+        seq_w_bg = None
+        ratio_w = 0.0
+        pfm_bg = w2_pos = w2_bg = None
+
+    pfm_pos = np.zeros((W, alphabet_size), dtype=np.float64)
     # Pad sequences with -1 so edge hits simply skip out-of-bounds flank cells
     padded = np.full((N, L + 2 * flank), -1, dtype=np.int32)
     padded[:, flank:flank + L] = ints
@@ -330,31 +410,61 @@ def grow_monomer_pwm(
         if len(ii) == 0:
             return
         # Exact biophysical weighting: 1.0 for exact core, 0.35 for 1-mismatch degenerate variants
-        hw = seq_w[ii] * np.where(mm_mat[ii, pp] == 0, 1.0, 0.35)
-        keep = hw > 0.0
-        if not np.any(keep):
-            return
-        ii, pp, hw = ii[keep], pp[keep], hw[keep]
-        # Extract (H, W) windows starting at pp in padded (since core starts at pp+flank)
-        idx_mat = pp[:, None] + np.arange(W, dtype=np.int32)[None, :]
-        patches = padded[ii[:, None], idx_mat]  # (H, W)
-        if do_rc:
-            rev = patches[:, ::-1]
-            patches = np.where(rev >= 0, 3 - rev, -1)
-        for col in range(W):
-            valid = patches[:, col] >= 0
-            if np.any(valid):
-                np.add.at(pfm[col], patches[valid, col], hw[valid])
+        mm_w = np.where(mm_mat[ii, pp] == 0, 1.0, 0.35)
+        hw_p = seq_w[ii] * mm_w
+        if need_bg:
+            hw_b = seq_w_bg[ii] * mm_w
+            kp = hw_p > 0.0
+            kb = hw_b > 0.0
+            if not (np.any(kp) or np.any(kb)):
+                return
+            idx_mat = pp[:, None] + np.arange(W, dtype=np.int32)[None, :]
+            patches = padded[ii[:, None], idx_mat]
+            if do_rc:
+                rev = patches[:, ::-1]
+                patches = np.where(rev >= 0, 3 - rev, -1)
+            for col in range(W):
+                if np.any(kp):
+                    vp = kp & (patches[:, col] >= 0)
+                    if np.any(vp):
+                        np.add.at(pfm_pos[col], patches[vp, col], hw_p[vp])
+                        np.add.at(w2_pos[col], patches[vp, col], hw_p[vp] ** 2)
+                if np.any(kb):
+                    vb = kb & (patches[:, col] >= 0)
+                    if np.any(vb):
+                        np.add.at(pfm_bg[col], patches[vb, col], hw_b[vb])
+                        np.add.at(w2_bg[col], patches[vb, col], hw_b[vb] ** 2)
+        else:
+            keep = hw_p > 0.0
+            if not np.any(keep):
+                return
+            ii_k, pp_k, hw_k = ii[keep], pp[keep], hw_p[keep]
+            idx_mat = pp_k[:, None] + np.arange(W, dtype=np.int32)[None, :]
+            patches = padded[ii_k[:, None], idx_mat]
+            if do_rc:
+                rev = patches[:, ::-1]
+                patches = np.where(rev >= 0, 3 - rev, -1)
+            for col in range(W):
+                valid = patches[:, col] >= 0
+                if np.any(valid):
+                    np.add.at(pfm_pos[col], patches[valid, col], hw_k[valid])
 
     _accumulate(mm_fwd, do_rc=False)
     if mm_rev is not None:
         _accumulate(mm_rev, do_rc=True)
 
     bg = _bg_frequencies(ints, alphabet_size)
-    probs = pfm / np.sum(pfm, axis=1, keepdims=True)
-    # True biophysical log-odds in nats: log(P(b|motif) / P(b|bg)), clipped cleanly for stability
-    pwm = np.clip(np.log(np.maximum(probs, 1e-4) / bg[None, :]), -4.0, 4.0)
-    return pwm.astype(np.float32)
+    pwm = _count_space_hypersphere_log_odds(
+        pfm_pos, pfm_bg, w2_pos, w2_bg, ratio_w, bg,
+        pseudocount=pseudocount, bg_scale=bg_subtract_scale, z_shell=hypersphere_z,
+    )
+    if return_counts:
+        counts = dict(
+            pfm_pos=pfm_pos, pfm_bg=pfm_bg, w2_pos=w2_pos, w2_bg=w2_bg,
+            ratio_w=float(ratio_w), bg=bg, pseudocount=float(pseudocount),
+        )
+        return pwm, counts
+    return pwm
 
 
 def score_monomer_pwm(
@@ -747,21 +857,30 @@ def fit_hierarchical_pwm(
 
     r0 = _residual_vec(pred0_tr)
     l1_pwms: List[np.ndarray] = []
+    l1_counts: List[Dict[str, object]] = []
     l1_maps_tr: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
     l1_maps_va: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
     X_tr_blocks: List[np.ndarray] = []
     X_va_blocks: List[np.ndarray] = []
     block_slices: Dict[str, Tuple[int, int]] = {}
     col_cursor = 0
+    collect_counts = bool(hypersphere_compress_pwms and mode == "pwm" and has_val)
 
     if l1_cids:
         if mode == "pwm":
             f_tr_list, f_va_list = [], []
             for cid in l1_cids:
-                pwm = grow_monomer_pwm(
-                    ints_tr, r0, int(rep_k[cid]), k, A, flank=flank,
-                    reverse_complement=reverse_complement,
-                )
+                if collect_counts:
+                    pwm, cnt_pkt = grow_monomer_pwm(
+                        ints_tr, r0, int(rep_k[cid]), k, A, flank=flank,
+                        reverse_complement=reverse_complement, return_counts=True,
+                    )
+                    l1_counts.append(cnt_pkt)
+                else:
+                    pwm = grow_monomer_pwm(
+                        ints_tr, r0, int(rep_k[cid]), k, A, flank=flank,
+                        reverse_complement=reverse_complement,
+                    )
                 l1_pwms.append(pwm)
                 ftr, mtr = score_monomer_pwm(oh_tr, pwm, reverse_complement=reverse_complement, return_maps=True)
                 f_tr_list.append(ftr)
@@ -868,6 +987,7 @@ def fit_hierarchical_pwm(
     # --- LEVEL 2.5: Residual Re-Extraction of Unmasked Secondary Motifs on r^(2) ---
     l25_cids: List[int] = []
     l25_pwms: List[np.ndarray] = []
+    l25_counts: List[Dict[str, object]] = []
     if reextract and max_l25_reextract > 0:
         base_l25_tr = pred_l12_tr if subtract else pred0_tr
         r2 = _residual_vec(base_l25_tr)
@@ -882,10 +1002,17 @@ def fit_hierarchical_pwm(
             if mode == "pwm":
                 f25_tr, f25_va = [], []
                 for cid in l25_cids:
-                    pwm = grow_monomer_pwm(
-                        ints_tr, r2, int(rep_k[cid]), k, A, flank=flank,
-                        reverse_complement=reverse_complement,
-                    )
+                    if collect_counts:
+                        pwm, cnt_pkt = grow_monomer_pwm(
+                            ints_tr, r2, int(rep_k[cid]), k, A, flank=flank,
+                            reverse_complement=reverse_complement, return_counts=True,
+                        )
+                        l25_counts.append(cnt_pkt)
+                    else:
+                        pwm = grow_monomer_pwm(
+                            ints_tr, r2, int(rep_k[cid]), k, A, flank=flank,
+                            reverse_complement=reverse_complement,
+                        )
                     l25_pwms.append(pwm)
                     f25_tr.append(score_monomer_pwm(oh_tr, pwm, reverse_complement=reverse_complement))
                     if has_val:
@@ -913,22 +1040,31 @@ def fit_hierarchical_pwm(
         final_head = head_l1
         pred_crys_va = pred0_va
 
-    # Optional Conformal Hypersphere PWM Noise-Push-Out (Val-gated!)
+    # Optional Count-Space Matched-Background Hypersphere Subtraction BEFORE log (Val-gated!)
+    # Replaces post-log l1_soft shrinkage so strong core entries suffer zero systematic bias
+    # while additive 0/1-mismatch background & flank noise are pushed out in count space.
     hypersphere_compression = None
-    if hypersphere_compress_pwms and mode == "pwm" and has_val and (l1_pwms or l25_pwms):
+    if hypersphere_compress_pwms and mode == "pwm" and has_val and (l1_counts or l25_counts):
         base_va_loss = _eval_val_loss(pred_crys_va, y_va, task)
         n_before = sum(int(np.sum(np.abs(p) > 1e-6)) for p in (l1_pwms + l25_pwms))
         n_total = sum(p.size for p in (l1_pwms + l25_pwms))
+        cols_total = sum(int(p.shape[0]) for p in (l1_pwms + l25_pwms))
         best_pack = None
         best_va_loss = base_va_loss
-        for se_val in (0.04, 0.06, 0.10):
+        for bg_sc, z_sh in ((0.4, 1.0), (0.5, 1.5), (0.6, 1.5), (0.7, 2.0), (1.0, 2.0)):
             cand_l1 = [
-                compress_feature_hypersphere(p, se=np.array([se_val]), alpha=alpha, mode="l1_soft")["compressed"]
-                for p in l1_pwms
+                _count_space_hypersphere_log_odds(
+                    c["pfm_pos"], c["pfm_bg"], c["w2_pos"], c["w2_bg"], c["ratio_w"], c["bg"],
+                    pseudocount=c["pseudocount"], bg_scale=bg_sc, z_shell=z_sh,
+                )
+                for c in l1_counts
             ]
             cand_l25 = [
-                compress_feature_hypersphere(p, se=np.array([se_val]), alpha=alpha, mode="l1_soft")["compressed"]
-                for p in l25_pwms
+                _count_space_hypersphere_log_odds(
+                    c["pfm_pos"], c["pfm_bg"], c["w2_pos"], c["w2_bg"], c["ratio_w"], c["bg"],
+                    pseudocount=c["pseudocount"], bg_scale=bg_sc, z_shell=z_sh,
+                )
+                for c in l25_counts
             ]
             # Re-score monomer, dependent epistasis, and re-extracted blocks consistently
             tr_blks_c = list(X_tr_blocks)
@@ -967,14 +1103,19 @@ def fit_hierarchical_pwm(
             vl_c = _eval_val_loss(pv_c, y_va, task)
             if vl_c < best_va_loss - 1e-5:
                 best_va_loss = vl_c
-                best_pack = (se_val, cand_l1, cand_l25, hd_c, pv_c)
+                best_pack = (bg_sc, z_sh, cand_l1, cand_l25, hd_c, pv_c)
 
         if best_pack is not None:
-            best_se, l1_pwms, l25_pwms, final_head, pred_crys_va = best_pack
+            best_bg, best_z, l1_pwms, l25_pwms, final_head, pred_crys_va = best_pack
             n_after = sum(int(np.sum(np.abs(p) > 1e-6)) for p in (l1_pwms + l25_pwms))
+            cols_zeroed = sum(int(np.sum(np.max(np.abs(p), axis=1) <= 1e-6)) for p in (l1_pwms + l25_pwms))
             hypersphere_compression = dict(
                 applied=True,
-                best_se=float(best_se),
+                space="count",
+                bg_scale=float(best_bg),
+                hypersphere_z=float(best_z),
+                cols_zeroed=int(cols_zeroed),
+                cols_total=int(cols_total),
                 entries_before=int(n_before),
                 entries_after=int(n_after),
                 entries_total=int(n_total),
@@ -984,7 +1125,8 @@ def fit_hierarchical_pwm(
             )
         else:
             hypersphere_compression = dict(
-                applied=False, best_se=0.0, entries_before=int(n_before),
+                applied=False, space="count", bg_scale=0.0, hypersphere_z=0.0,
+                cols_zeroed=0, cols_total=int(cols_total), entries_before=int(n_before),
                 entries_after=int(n_before), entries_total=int(n_total), pct_zeroed=0.0,
                 val_loss_before=round(base_va_loss, 5), val_loss_after=round(base_va_loss, 5),
             )
