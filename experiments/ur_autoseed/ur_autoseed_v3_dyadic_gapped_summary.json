@@ -1,0 +1,198 @@
+{
+  "runtime_sec": 1751.4,
+  "device": "cuda",
+  "dyadic_autoseed_discovery": {
+    "k=2": {
+      "observed_keys": 1890,
+      "n_raw_sig": 10,
+      "n_homotypic_1hop_in_raw_sig": 9,
+      "n_het_sig": 1,
+      "n_gapped_in_selected": 12
+    },
+    "k=3": {
+      "observed_keys": 32199,
+      "n_raw_sig": 4,
+      "n_homotypic_1hop_in_raw_sig": 1,
+      "n_het_sig": 3,
+      "n_gapped_in_selected": 36
+    },
+    "round2_rewired_k2": {
+      "kept": 11,
+      "born": 7
+    },
+    "round2_rewired_k3": {
+      "kept": 28,
+      "born": 18
+    }
+  },
+  "models": {
+    "M1_Frozen_DyadicHet_Autoseed_L2L3": {
+      "n_readout_params": 54,
+      "val": {
+        "auc": 0.7555,
+        "acc": 0.7233,
+        "nll": 0.5574,
+        "cat85": 0.0017
+      },
+      "test_clean": {
+        "auc": 0.585,
+        "acc": 0.66,
+        "nll": 0.6308,
+        "cat85": 0.0033,
+        "sphynx_recall": 0.11,
+        "sphynx_cat85": 0.02
+      },
+      "test_rot90": {
+        "auc": 0.5886,
+        "acc": 0.6683,
+        "nll": 0.63,
+        "cat85": 0.0083
+      },
+      "rot90_logit_r": 0.9867
+    },
+    "M2_PredGuided_DyadicHet_Autoseed_L2L3": {
+      "n_readout_params": 54,
+      "val": {
+        "auc": 0.7962,
+        "acc": 0.755,
+        "nll": 0.5094,
+        "cat85": 0.0233
+      },
+      "test_clean": {
+        "auc": 0.6497,
+        "acc": 0.6317,
+        "nll": 0.6618,
+        "cat85": 0.0483,
+        "sphynx_recall": 0.48,
+        "sphynx_cat85": 0.12
+      },
+      "test_rot90": {
+        "auc": 0.648,
+        "acc": 0.6317,
+        "nll": 0.6626,
+        "cat85": 0.05
+      },
+      "rot90_logit_r": 0.9629
+    },
+    "M3a_Frozen_RandomDyadic_Ctrl_L2L3": {
+      "n_readout_params": 54,
+      "val": {
+        "auc": 0.7621,
+        "acc": 0.7167,
+        "nll": 0.5519,
+        "cat85": 0.0067
+      },
+      "test_clean": {
+        "auc": 0.611,
+        "acc": 0.6733,
+        "nll": 0.6205,
+        "cat85": 0.01,
+        "sphynx_recall": 0.16,
+        "sphynx_cat85": 0.02
+      },
+      "test_rot90": {
+        "auc": 0.6141,
+        "acc": 0.68,
+        "nll": 0.6187,
+        "cat85": 0.0117
+      },
+      "rot90_logit_r": 0.9868
+    },
+    "M3b_PredGuided_RandomDyadic_Ctrl_L2L3": {
+      "n_readout_params": 54,
+      "val": {
+        "auc": 0.7994,
+        "acc": 0.73,
+        "nll": 0.5101,
+        "cat85": 0.02
+      },
+      "test_clean": {
+        "auc": 0.6157,
+        "acc": 0.6317,
+        "nll": 0.6544,
+        "cat85": 0.0367,
+        "sphynx_recall": 0.33,
+        "sphynx_cat85": 0.14
+      },
+      "test_rot90": {
+        "auc": 0.6268,
+        "acc": 0.6633,
+        "nll": 0.6466,
+        "cat85": 0.0417
+      },
+      "rot90_logit_r": 0.9695
+    },
+    "M4_Round2_Rewired_Autoseed_L2L3": {
+      "n_readout_params": 65,
+      "val": {
+        "auc": 0.79,
+        "acc": 0.74,
+        "nll": 0.5234,
+        "cat85": 0.0383
+      },
+      "test_clean": {
+        "auc": 0.6524,
+        "acc": 0.6667,
+        "nll": 0.627,
+        "cat85": 0.055,
+        "sphynx_recall": 0.27,
+        "sphynx_cat85": 0.22
+      },
+      "test_rot90": {
+        "auc": 0.6533,
+        "acc": 0.67,
+        "nll": 0.6274,
+        "cat85": 0.0583
+      },
+      "rot90_logit_r": 0.9694
+    },
+    "M5_Full_UrAutoseed_v3_Rec_Craters_L1": {
+      "n_readout_params": 611,
+      "val": {
+        "auc": 0.8161,
+        "acc": 0.7367,
+        "nll": 0.4987,
+        "cat85": 0.0167
+      },
+      "test_clean": {
+        "auc": 0.6805,
+        "acc": 0.6917,
+        "nll": 0.5958,
+        "cat85": 0.03,
+        "sphynx_recall": 0.37,
+        "sphynx_cat85": 0.11
+      },
+      "test_rot90": {
+        "auc": 0.6804,
+        "acc": 0.6967,
+        "nll": 0.5964,
+        "cat85": 0.0367
+      },
+      "rot90_logit_r": 0.9748
+    },
+    "M6_Full_RandomDyadic_Ctrl_Rec_Craters_L1": {
+      "n_readout_params": 611,
+      "val": {
+        "auc": 0.7998,
+        "acc": 0.7317,
+        "nll": 0.5128,
+        "cat85": 0.0183
+      },
+      "test_clean": {
+        "auc": 0.6337,
+        "acc": 0.6683,
+        "nll": 0.6293,
+        "cat85": 0.035,
+        "sphynx_recall": 0.28,
+        "sphynx_cat85": 0.1
+      },
+      "test_rot90": {
+        "auc": 0.6436,
+        "acc": 0.6833,
+        "nll": 0.6216,
+        "cat85": 0.04
+      },
+      "rot90_logit_r": 0.9766
+    }
+  }
+}
