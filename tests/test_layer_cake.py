@@ -273,3 +273,23 @@ def test_imbalanced_19class_multiclass_layer_cake():
     )
     assert res_null["n_layers"] == 0 and res_null["active_ids"] == []
 
+
+def test_layer_cake_edge_cases():
+    """Guards empty feature matrices, constant zero columns, and unobserved multiclass labels."""
+    N = 60
+    F_empty = np.zeros((N, 0), dtype=np.float64)
+    y_bin = np.array([0, 1] * (N // 2), dtype=np.float64)
+    s_b = ag.cmi_screen_binary(np.zeros(N), F_empty, y_bin, set(), n_null=19, seed=0)
+    assert s_b["cmi_bits"].shape == (0,) and s_b["floor_bits"] == 0.0
+    fit_b = ag.layer_cake_fit_binary(F_empty, y_bin, max_layers=2, n_null=19, seed=0)
+    assert fit_b["n_layers"] == 0 and fit_b["active_ids"] == []
+
+    # Constant-zero columns + unobserved class id=3 out of n_classes=4
+    F_const = np.zeros((N, 5), dtype=np.float64)
+    y_mc = np.array([0, 1, 2] * (N // 3), dtype=np.int64)
+    s_m = ag.cmi_screen_multiclass(np.zeros((N, 4)), F_const, y_mc, set(), n_null=19, seed=0)
+    assert np.all(s_m["cmi_bits"] == 0.0)
+    fit_m = ag.layer_cake_fit_multiclass(F_const, y_mc, n_classes=4, max_layers=2, n_null=19, seed=0)
+    assert fit_m["n_layers"] == 0 and fit_m["active_ids"] == []
+
+

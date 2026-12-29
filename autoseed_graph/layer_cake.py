@@ -95,7 +95,15 @@ def cmi_screen_binary(
     """
     F = np.asarray(F, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
+    if F.ndim != 2:
+        raise ValueError(f"F must be 2D (N, M), got shape {F.shape}")
     N, M = F.shape
+    if M == 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return dict(
+            cmi_bits=empty, net_bits=empty, floor_bits=0.0,
+            round_tax_bits=float(round_tax_bits), threshold_bits=empty, null_mode=null_mode,
+        )
     p = _sigmoid(np.asarray(logits, dtype=np.float64))
     r = y - p
     v = p * (1.0 - p)
@@ -193,6 +201,12 @@ def cmi_screen_multiclass(
 
     if F.ndim == 3:
         _, M, _ = F.shape
+        if M == 0:
+            empty = np.zeros(0, dtype=np.float64)
+            return dict(
+                cmi_bits=empty, net_bits=empty, floor_bits=0.0,
+                round_tax_bits=float(round_tax_bits), threshold_bits=empty, null_mode=null_mode,
+            )
         ef = np.einsum("nc,nmc->nm", p, F)
         ef2 = np.einsum("nc,nmc->nm", p, F * F)
         s_mat = F[ar, :, y] - ef
@@ -218,6 +232,12 @@ def cmi_screen_multiclass(
             null_max[k] = float(np.max(cn)) if M > 0 else 0.0
     elif F.ndim == 2:
         _, M = F.shape
+        if M == 0:
+            empty = np.zeros(0, dtype=np.float64)
+            return dict(
+                cmi_bits=empty, net_bits=empty, floor_bits=0.0,
+                round_tax_bits=float(round_tax_bits), threshold_bits=empty, null_mode=null_mode,
+            )
         # Center F per-column (nuisance-adjusted for class intercepts b_c)
         F_eff = F - np.mean(F, axis=0, keepdims=True)
         F2 = F_eff * F_eff
