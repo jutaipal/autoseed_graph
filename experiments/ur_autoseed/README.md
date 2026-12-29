@@ -14,6 +14,10 @@ Experimental branch generalizing `autoseed_graph` to continuous visual graphs on
    - **3-way spatial null diagnostic:** `SE(2)` Fiber-Permutation (`ag.permute_fibers`) yields the most `k=2` FWER peaks (`14` raw / `4` het-sig vs `6` raw radial), while purely radial `k=3` (`10` het-sig vs `3` fiber) wins at `k=3` due to $3^3 = 27\times$ bin-splitting of `k=3` triangles on `180` images.
    - **Clean CMI Layer-Cake (`13` params only!):** Frozen `V6_M2` reaches **`Val 0.7957` (`cat85 = 0.008`, `p=13`)** — beating both unpruned `68`-param `V6_M1` (`0.7496`) and `Exp 7B`'s `31`-param `0.7520`! Interleaved `V6_M3` (`p=13`) beats matched random `V6_R3` by `+4.4` Val / `+2.8` Test & Rot90 (`0.614` vs `0.586`) and stops automatically at the Rademacher+Kraft sampling floor.
    - **1-Bit Crystal + Fluid Hybrid:** On `V6_M4f_Frozen`, the 1-bit MDL switch fires cleanly (`+4.9 bits` Val), lifting Test & Rot90 `0.6045 → 0.6546` (`Sphynx 0.170 → 0.360`, beating both Crystal-only `0.6045` and Fluid-only `0.6528`).
+8. **Ur-Autoseed v7 Canonical (`ur_autoseed_v7_canonical.py`) — Direct `autoseed_graph.{dyadic,layer_cake}` Composition (Zero Rube Goldberg!):** Combines `k=2` `SE(2)` Fiber-Permutation (`ag.permute_fibers`, `14` raw / `4` het-sig) with `k=3` Purely Radial (`ag.permuted_labels`, `10` het-sig, eliminating `k=3` 27× angular bin-splitting), exact conformal Rademacher CMI Layer-Cake (`ag.layer_cake_fit_binary`), **Val-Gated Proximal Prediction-Guided Shifting** (fixing v6's blind Train over-shift `cat85` `0.008 → 0.072`), and `ag.crystal_fluid_mdl_gate` (1-bit switch + 4-bit quantized blend). Exact `Rot90 cos = 1.0000` (`logit r = 1.000`) everywhere:
+   - **Frozen Hybrid Layer-Cake (`V7_M2`, `p=12`):** `Test/Rot90 = 0.6151` (`cat85 = 0.007`), beating matched random `V7_R2` (`0.5844`, `cat85 = 0.015`) by **`+3.1` AUC** and `v6 M2` (`0.6045`).
+   - **Val-Gated Interleaved Layer-Cake (`V7_M3`, `L=3, sh=3, p=14`):** All 3 shifts Val-accepted before stopping at the exact conformal floor (`cmi_sampling_floor_at_layer_4`), lifting `Val` `0.7534 → 0.7798`, `Test/Rot90` `0.6151 → 0.6237` (`Sphynx 0.280`), beating matched random `V7_R3` (`0.6099`) and halving v6's `cat85` (`0.072 → 0.038`).
+   - **1-Bit Crystal + Fluid (`V7_M4f`, `+22.6b` net Val MDL, `a=0.7`):** Lifts `Val` to **`0.7910`**, `Test/Rot90 = 0.6530`, and slashes `cat85` in half vs Fluid-only (`0.032 → 0.015`) and vs `v6 M4f` (`0.042 → 0.015`).
 
 ## Zero-Homology Oxford-IIIT Pet Results (Same Split Across All Rows)
 
@@ -41,5 +45,8 @@ Experimental branch generalizing `autoseed_graph` to continuous visual graphs on
 | **v6 `M3` / `R3` Interleaved CMI Layer-Cake (Autoseed / Rand)** | **13 / 12** | **0.779** / 0.735 | **0.614** / 0.586 | 0.290 / 0.290 | **0.614** / 0.586 (`1.000`) | 0.072 / 0.065 |
 | **v6 `M4f` 1-Bit Frozen Crystal + Fluid (`+4.9b` Val MDL)** | **13 + 349** | 0.774 | **0.655** | **0.360** | **0.655** (`1.000`) | 0.042 |
 | *v6 `M4f` Fluid-Only Control (L2 Shrinkage)* | *349* | *0.774* | *0.653* | *0.350* | *0.653 (`1.000`)* | *0.032* |
+| **v7 `M2` / `R2` Canonical Frozen Hybrid Layer-Cake (Autoseed / Rand)** | **12 / 13** | 0.753 / 0.766 | **0.615** / 0.584 | 0.150 / 0.230 | **0.615** / 0.584 (`1.000`) | **0.007** / 0.015 |
+| **v7 `M3` / `R3` Canonical Val-Gated Interleaved Layer-Cake (Autoseed / Rand)** | **14 / 13** | 0.780 / 0.794 | **0.624** / 0.610 | **0.280** / 0.290 | **0.624** / 0.610 (`1.000`) | **0.038** / 0.035 |
+| **v7 `M4f` Canonical 1-Bit Crystal + Fluid (`+22.6b` Val MDL, `a=0.7`)** | **12 + 349** | **0.791** | **0.653** | **0.300** | **0.653** (`1.000`) | **0.015** |
 | *Reference: 241k End-to-End CNN* | *241k* | *—* | *0.664* | *0.290* | *0.662* | *0.133* |
 | *Reference: 2005 HOG / 2012 IFV+SPM* | *1.6k / 15.4k* | *— / 0.898* | *0.683 / 0.732* | *0.540 / 0.320* | *0.648 / 0.625* | *0.067 / 0.055* |
