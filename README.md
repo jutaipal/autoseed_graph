@@ -7,6 +7,10 @@ are design choices that are still being evaluated, and results depend strongly o
 
 Lab-internal; licensing to be decided.
 
+For the mathematical basis of why `(1-edit + 1-shift)` excess local maxima and multiplicative
+parallel-slope shoulders separate causal motifs from collateral shifts (with links to the 31
+Lean 4 formal proofs), see [THEORY.md](THEORY.md).
+
 ## The idea
 
 Autoseed picks motif seeds from sequencing data as **local maxima** of k-mer counts. A k-mer is
