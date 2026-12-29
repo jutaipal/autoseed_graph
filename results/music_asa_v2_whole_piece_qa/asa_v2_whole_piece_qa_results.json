@@ -1,0 +1,593 @@
+{
+  "runtime_sec": 208.4,
+  "mozart": {
+    "composer": "Mozart",
+    "structure_function_h_x_k": [
+      {
+        "rung": "k0_unigram_prior",
+        "desc": "Flat unigram note prior (notes only, no structure)",
+        "k_params": 38,
+        "model_bits": 273.4,
+        "test_bits_per_note": 8.0722,
+        "test_data_bits": 66966.7,
+        "test_total_mdl_bits": 67240.0,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": null
+      },
+      {
+        "rung": "k1_v1_fragments",
+        "desc": "Pilot V1: local rhythm, harmony, Autoseed 3-motifs, step-reversal",
+        "k_params": 306,
+        "model_bits": 2201.4,
+        "test_bits_per_note": 6.2201,
+        "test_data_bits": 51601.9,
+        "test_total_mdl_bits": 53803.3,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": 7.97
+      },
+      {
+        "rung": "k2_meter_mode",
+        "desc": "+ Mode (maj/min) & Meter (3/4 vs 4/4) + Exact Bar-Summing Transducer",
+        "k_params": 366,
+        "model_bits": 2633.0,
+        "test_bits_per_note": 6.1774,
+        "test_data_bits": 51248.0,
+        "test_total_mdl_bits": 53881.0,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": 0.82
+      },
+      {
+        "rung": "k3_keysafe_voice",
+        "desc": "+ Key-Safe Voice-Leading & Chromatic Preparation/Resolution Law",
+        "k_params": 414,
+        "model_bits": 2978.4,
+        "test_bits_per_note": 6.1964,
+        "test_data_bits": 51405.2,
+        "test_total_mdl_bits": 54383.5,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": -0.46
+      },
+      {
+        "rung": "k4_qa_periods",
+        "desc": "+ Measure-Aligned 8-Bar Question-Answer (Q: V Half-Cad -> A: Parallel + I)",
+        "k_params": 450,
+        "model_bits": 3237.3,
+        "test_bits_per_note": 6.183,
+        "test_data_bits": 51294.4,
+        "test_total_mdl_bits": 54531.8,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": 0.43
+      },
+      {
+        "rung": "k5_whole_piece_form",
+        "desc": "+ Whole-Piece Exposition(I) -> Development(V/vi) -> Recapitulation(I) Form",
+        "k_params": 468,
+        "model_bits": 3366.8,
+        "test_bits_per_note": 6.1549,
+        "test_data_bits": 51061.1,
+        "test_total_mdl_bits": 54427.9,
+        "n_test_notes": 8296,
+        "bits_saved_per_model_bit": 1.8
+      }
+    ],
+    "authentic_whole_piece_qa": {
+      "q_bar4_v_dom_pct": 24.6,
+      "a_bar8_i_ton_pct": 12.9,
+      "lag4_bar_selfsim": 0.355,
+      "lag8_bar_selfsim": 0.34,
+      "lag16_bar_selfsim": 0.305,
+      "diatonic_pct": 80.6
+    },
+    "evaluations": {
+      "V1_Fragments_k1": {
+        "originality": {
+          "copy_6gram_pct": 0.068,
+          "lcs_mean": 4.95,
+          "lcs_max": 7,
+          "self_diversity_jaccard": 0.9982
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 29.7,
+          "a_bar8_i_ton_pct": 20.0,
+          "lag4_bar_selfsim": 0.355,
+          "lag8_bar_selfsim": 0.347,
+          "lag16_bar_selfsim": 0.352,
+          "diatonic_pct": 66.2
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "se": 0.0,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.9826,
+            "ci_lo": 0.9692,
+            "ci_hi": 0.9932,
+            "se": 0.0063,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.9608,
+            "ci_lo": 0.9349,
+            "ci_hi": 0.9841,
+            "se": 0.0123,
+            "power_d010": 1.0
+          },
+          "rhythm": {
+            "auc": 0.8303,
+            "ci_lo": 0.7774,
+            "ci_hi": 0.8859,
+            "se": 0.028,
+            "power_d010": 0.947
+          },
+          "harmony": {
+            "auc": 0.9244,
+            "ci_lo": 0.8935,
+            "ci_hi": 0.9552,
+            "se": 0.0163,
+            "power_d010": 1.0
+          },
+          "form": {
+            "auc": 0.9919,
+            "ci_lo": 0.9823,
+            "ci_hi": 0.999,
+            "se": 0.0044,
+            "power_d010": 1.0
+          },
+          "all": {
+            "auc": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "se": 0.0,
+            "power_d010": 1.0
+          }
+        }
+      },
+      "V2_Meter_KeySafe_k3": {
+        "originality": {
+          "copy_6gram_pct": 0.149,
+          "lcs_mean": 5.04,
+          "lcs_max": 7,
+          "self_diversity_jaccard": 0.9976
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 30.6,
+          "a_bar8_i_ton_pct": 17.5,
+          "lag4_bar_selfsim": 0.367,
+          "lag8_bar_selfsim": 0.372,
+          "lag16_bar_selfsim": 0.358,
+          "diatonic_pct": 88.8
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 0.994,
+            "ci_lo": 0.9873,
+            "ci_hi": 0.9991,
+            "se": 0.0031,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.9699,
+            "ci_lo": 0.9482,
+            "ci_hi": 0.9903,
+            "se": 0.011,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.9538,
+            "ci_lo": 0.9287,
+            "ci_hi": 0.976,
+            "se": 0.0122,
+            "power_d010": 1.0
+          },
+          "rhythm": {
+            "auc": 0.9618,
+            "ci_lo": 0.9384,
+            "ci_hi": 0.9833,
+            "se": 0.0116,
+            "power_d010": 1.0
+          },
+          "harmony": {
+            "auc": 0.7614,
+            "ci_lo": 0.6927,
+            "ci_hi": 0.8207,
+            "se": 0.0324,
+            "power_d010": 0.869
+          },
+          "form": {
+            "auc": 0.981,
+            "ci_lo": 0.9625,
+            "ci_hi": 0.9956,
+            "se": 0.0089,
+            "power_d010": 1.0
+          },
+          "all": {
+            "auc": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "se": 0.0,
+            "power_d010": 1.0
+          }
+        }
+      },
+      "V2_WholePiece_QA_k5": {
+        "originality": {
+          "copy_6gram_pct": 0.102,
+          "lcs_mean": 4.84,
+          "lcs_max": 7,
+          "self_diversity_jaccard": 0.9992
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 97.5,
+          "a_bar8_i_ton_pct": 99.2,
+          "lag4_bar_selfsim": 0.369,
+          "lag8_bar_selfsim": 0.268,
+          "lag16_bar_selfsim": 0.52,
+          "diatonic_pct": 81.3
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 0.9987,
+            "ci_lo": 0.9958,
+            "ci_hi": 1.0,
+            "se": 0.0012,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.992,
+            "ci_lo": 0.9838,
+            "ci_hi": 0.9977,
+            "se": 0.0035,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.8917,
+            "ci_lo": 0.8484,
+            "ci_hi": 0.939,
+            "se": 0.0224,
+            "power_d010": 0.994
+          },
+          "rhythm": {
+            "auc": 0.9649,
+            "ci_lo": 0.94,
+            "ci_hi": 0.9851,
+            "se": 0.0118,
+            "power_d010": 1.0
+          },
+          "harmony": {
+            "auc": 0.994,
+            "ci_lo": 0.9864,
+            "ci_hi": 0.9993,
+            "se": 0.0034,
+            "power_d010": 1.0
+          },
+          "form": {
+            "auc": 0.5285,
+            "ci_lo": 0.4471,
+            "ci_hi": 0.6083,
+            "se": 0.0398,
+            "power_d010": 0.71
+          },
+          "all": {
+            "auc": 0.9981,
+            "ci_lo": 0.9929,
+            "ci_hi": 1.0,
+            "se": 0.002,
+            "power_d010": 1.0
+          }
+        }
+      }
+    }
+  },
+  "haydn": {
+    "composer": "Haydn",
+    "structure_function_h_x_k": [
+      {
+        "rung": "k0_unigram_prior",
+        "desc": "Flat unigram note prior (notes only, no structure)",
+        "k_params": 38,
+        "model_bits": 294.0,
+        "test_bits_per_note": 7.9654,
+        "test_data_bits": 174640.9,
+        "test_total_mdl_bits": 174934.8,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": null
+      },
+      {
+        "rung": "k1_v1_fragments",
+        "desc": "Pilot V1: local rhythm, harmony, Autoseed 3-motifs, step-reversal",
+        "k_params": 306,
+        "model_bits": 2367.1,
+        "test_bits_per_note": 6.0694,
+        "test_data_bits": 133071.0,
+        "test_total_mdl_bits": 135438.1,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": 20.05
+      },
+      {
+        "rung": "k2_meter_mode",
+        "desc": "+ Mode (maj/min) & Meter (3/4 vs 4/4) + Exact Bar-Summing Transducer",
+        "k_params": 366,
+        "model_bits": 2831.3,
+        "test_bits_per_note": 6.023,
+        "test_data_bits": 132053.4,
+        "test_total_mdl_bits": 134884.7,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": 2.19
+      },
+      {
+        "rung": "k3_keysafe_voice",
+        "desc": "+ Key-Safe Voice-Leading & Chromatic Preparation/Resolution Law",
+        "k_params": 414,
+        "model_bits": 3202.6,
+        "test_bits_per_note": 6.0429,
+        "test_data_bits": 132489.5,
+        "test_total_mdl_bits": 135692.1,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": -1.17
+      },
+      {
+        "rung": "k4_qa_periods",
+        "desc": "+ Measure-Aligned 8-Bar Question-Answer (Q: V Half-Cad -> A: Parallel + I)",
+        "k_params": 450,
+        "model_bits": 3481.1,
+        "test_bits_per_note": 6.0303,
+        "test_data_bits": 132214.8,
+        "test_total_mdl_bits": 135695.9,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": 0.99
+      },
+      {
+        "rung": "k5_whole_piece_form",
+        "desc": "+ Whole-Piece Exposition(I) -> Development(V/vi) -> Recapitulation(I) Form",
+        "k_params": 468,
+        "model_bits": 3620.3,
+        "test_bits_per_note": 6.0249,
+        "test_data_bits": 132095.3,
+        "test_total_mdl_bits": 135715.6,
+        "n_test_notes": 21925,
+        "bits_saved_per_model_bit": 0.86
+      }
+    ],
+    "authentic_whole_piece_qa": {
+      "q_bar4_v_dom_pct": 24.3,
+      "a_bar8_i_ton_pct": 15.8,
+      "lag4_bar_selfsim": 0.359,
+      "lag8_bar_selfsim": 0.339,
+      "lag16_bar_selfsim": 0.304,
+      "diatonic_pct": 83.8
+    },
+    "evaluations": {
+      "V1_Fragments_k1": {
+        "originality": {
+          "copy_6gram_pct": 0.122,
+          "lcs_mean": 5.1,
+          "lcs_max": 9,
+          "self_diversity_jaccard": 0.9981
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 22.2,
+          "a_bar8_i_ton_pct": 20.0,
+          "lag4_bar_selfsim": 0.378,
+          "lag8_bar_selfsim": 0.366,
+          "lag16_bar_selfsim": 0.373,
+          "diatonic_pct": 69.3
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "se": 0.0,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.9865,
+            "ci_lo": 0.9734,
+            "ci_hi": 0.9966,
+            "se": 0.0058,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.9343,
+            "ci_lo": 0.8919,
+            "ci_hi": 0.9671,
+            "se": 0.019,
+            "power_d010": 1.0
+          },
+          "rhythm": {
+            "auc": 0.754,
+            "ci_lo": 0.6901,
+            "ci_hi": 0.8063,
+            "se": 0.0315,
+            "power_d010": 0.888
+          },
+          "harmony": {
+            "auc": 0.8499,
+            "ci_lo": 0.7936,
+            "ci_hi": 0.9066,
+            "se": 0.0276,
+            "power_d010": 0.952
+          },
+          "form": {
+            "auc": 0.9975,
+            "ci_lo": 0.9936,
+            "ci_hi": 0.9999,
+            "se": 0.0017,
+            "power_d010": 1.0
+          },
+          "all": {
+            "auc": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "se": 0.0,
+            "power_d010": 1.0
+          }
+        }
+      },
+      "V2_Meter_KeySafe_k3": {
+        "originality": {
+          "copy_6gram_pct": 0.318,
+          "lcs_mean": 5.34,
+          "lcs_max": 9,
+          "self_diversity_jaccard": 0.9947
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 29.2,
+          "a_bar8_i_ton_pct": 17.5,
+          "lag4_bar_selfsim": 0.412,
+          "lag8_bar_selfsim": 0.408,
+          "lag16_bar_selfsim": 0.395,
+          "diatonic_pct": 89.2
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 0.9951,
+            "ci_lo": 0.9876,
+            "ci_hi": 1.0,
+            "se": 0.0033,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.994,
+            "ci_lo": 0.9877,
+            "ci_hi": 0.9985,
+            "se": 0.0028,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.9647,
+            "ci_lo": 0.9421,
+            "ci_hi": 0.983,
+            "se": 0.011,
+            "power_d010": 1.0
+          },
+          "rhythm": {
+            "auc": 0.8433,
+            "ci_lo": 0.7911,
+            "ci_hi": 0.8895,
+            "se": 0.0249,
+            "power_d010": 0.98
+          },
+          "harmony": {
+            "auc": 0.7254,
+            "ci_lo": 0.6541,
+            "ci_hi": 0.7952,
+            "se": 0.0348,
+            "power_d010": 0.818
+          },
+          "form": {
+            "auc": 0.9775,
+            "ci_lo": 0.9608,
+            "ci_hi": 0.9903,
+            "se": 0.0079,
+            "power_d010": 1.0
+          },
+          "all": {
+            "auc": 0.9999,
+            "ci_lo": 0.9994,
+            "ci_hi": 1.0,
+            "se": 0.0002,
+            "power_d010": 1.0
+          }
+        }
+      },
+      "V2_WholePiece_QA_k5": {
+        "originality": {
+          "copy_6gram_pct": 0.251,
+          "lcs_mean": 5.16,
+          "lcs_max": 8,
+          "self_diversity_jaccard": 0.9968
+        },
+        "whole_piece_qa": {
+          "q_bar4_v_dom_pct": 96.9,
+          "a_bar8_i_ton_pct": 98.3,
+          "lag4_bar_selfsim": 0.399,
+          "lag8_bar_selfsim": 0.293,
+          "lag16_bar_selfsim": 0.549,
+          "diatonic_pct": 81.5
+        },
+        "fresh_neural": {
+          "cnn": {
+            "auc": 0.9952,
+            "ci_lo": 0.9899,
+            "ci_hi": 0.9991,
+            "se": 0.0024,
+            "power_d010": 1.0
+          },
+          "bigru_attn": {
+            "auc": 0.9935,
+            "ci_lo": 0.9869,
+            "ci_hi": 0.9987,
+            "se": 0.0031,
+            "power_d010": 1.0
+          }
+        },
+        "multiscale": {
+          "micro": {
+            "auc": 0.9101,
+            "ci_lo": 0.8695,
+            "ci_hi": 0.9448,
+            "se": 0.0178,
+            "power_d010": 1.0
+          },
+          "rhythm": {
+            "auc": 0.8592,
+            "ci_lo": 0.8083,
+            "ci_hi": 0.8997,
+            "se": 0.0234,
+            "power_d010": 0.989
+          },
+          "harmony": {
+            "auc": 0.9885,
+            "ci_lo": 0.9783,
+            "ci_hi": 0.9968,
+            "se": 0.0046,
+            "power_d010": 1.0
+          },
+          "form": {
+            "auc": 0.7101,
+            "ci_lo": 0.6531,
+            "ci_hi": 0.7773,
+            "se": 0.0321,
+            "power_d010": 0.877
+          },
+          "all": {
+            "auc": 0.9952,
+            "ci_lo": 0.9901,
+            "ci_hi": 0.9987,
+            "se": 0.0024,
+            "power_d010": 1.0
+          }
+        }
+      }
+    }
+  },
+  "concert_piano_audio": {
+    "01_asa_v2_whole_piece_qa_mozart_piano": {
+      "wav": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/01_asa_v2_whole_piece_qa_mozart_piano.wav",
+      "mid": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/01_asa_v2_whole_piece_qa_mozart_piano.mid"
+    },
+    "02_asa_v2_whole_piece_qa_haydn_piano": {
+      "wav": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/02_asa_v2_whole_piece_qa_haydn_piano.wav",
+      "mid": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/02_asa_v2_whole_piece_qa_haydn_piano.mid"
+    },
+    "03_authentic_untouched_mozart_piano_ctrl": {
+      "wav": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/03_authentic_untouched_mozart_piano_ctrl.wav",
+      "mid": "/home/agy/.gemini/antigravity-cli/scratch/autoseed-graph-music-asa/results/music_asa_v2_whole_piece_qa/concert_piano_audio/03_authentic_untouched_mozart_piano_ctrl.mid"
+    }
+  }
+}
