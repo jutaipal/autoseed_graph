@@ -342,5 +342,15 @@ def test_hypersphere_denoise_and_feature_compression():
     assert np.all(np.any(comp["nonzero_mask"][:, 2:8], axis=0)), "Core motif columns lost!"
     assert comp["compression_ratio"] < 0.65
 
+    # 4. Integrated Layer-Cake hypersphere_compress=True returns n_hypersphere_zeroed and preserves support
+    X_tr = rng.standard_normal((500, 12))
+    X_va = rng.standard_normal((200, 12))
+    y_tr = 2.5 * X_tr[:, 1] - 2.0 * X_tr[:, 4] + 0.5 * rng.standard_normal(500)
+    y_va = 2.5 * X_va[:, 1] - 2.0 * X_va[:, 4] + 0.5 * rng.standard_normal(200)
+    g_fit = ag.layer_cake_fit_gaussian(X_tr, y_tr, X_va, y_va, hypersphere_compress=True, seed=7)
+    assert {1, 4}.issubset(set(g_fit["active_ids"]))
+    assert "n_hypersphere_zeroed" in g_fit
+
+
 
 

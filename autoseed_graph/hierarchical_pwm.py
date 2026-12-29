@@ -40,6 +40,7 @@ from .layer_cake import (
     _solve_binary_logistic,
     cmi_screen_binary,
     cmi_screen_gaussian,
+    compress_feature_hypersphere,
     crystal_fluid_mdl_gate,
 )
 
@@ -676,6 +677,7 @@ def fit_hierarchical_pwm(
     include_epistasis: bool = True,
     reextract: bool = True,
     include_fluid: bool = False,
+    hypersphere_compress_pwms: bool = True,
     l2_reg: float = 2e-2,
     n_null: int = 39,
     alpha: float = 0.05,
@@ -911,6 +913,82 @@ def fit_hierarchical_pwm(
         final_head = head_l1
         pred_crys_va = pred0_va
 
+    # Optional Conformal Hypersphere PWM Noise-Push-Out (Val-gated!)
+    hypersphere_compression = None
+    if hypersphere_compress_pwms and mode == "pwm" and has_val and (l1_pwms or l25_pwms):
+        base_va_loss = _eval_val_loss(pred_crys_va, y_va, task)
+        n_before = sum(int(np.sum(np.abs(p) > 1e-6)) for p in (l1_pwms + l25_pwms))
+        n_total = sum(p.size for p in (l1_pwms + l25_pwms))
+        best_pack = None
+        best_va_loss = base_va_loss
+        for se_val in (0.04, 0.06, 0.10):
+            cand_l1 = [
+                compress_feature_hypersphere(p, se=np.array([se_val]), alpha=alpha, mode="l1_soft")["compressed"]
+                for p in l1_pwms
+            ]
+            cand_l25 = [
+                compress_feature_hypersphere(p, se=np.array([se_val]), alpha=alpha, mode="l1_soft")["compressed"]
+                for p in l25_pwms
+            ]
+            # Re-score monomer, dependent epistasis, and re-extracted blocks consistently
+            tr_blks_c = list(X_tr_blocks)
+            va_blks_c = list(X_va_blocks)
+            b_idx = 0
+            c_maps_tr, c_maps_va = [], []
+            if "level1" in block_slices:
+                f1_tr_c, f1_va_c = [], []
+                for p in cand_l1:
+                    ft_tr, mp_tr = score_monomer_pwm(oh_tr, p, reverse_complement=reverse_complement, return_maps=True)
+                    ft_va, mp_va = score_monomer_pwm(oh_va, p, reverse_complement=reverse_complement, return_maps=True)
+                    f1_tr_c.append(ft_tr); c_maps_tr.append(mp_tr)
+                    f1_va_c.append(ft_va); c_maps_va.append(mp_va)
+                tr_blks_c[b_idx] = np.hstack(f1_tr_c)
+                va_blks_c[b_idx] = np.hstack(f1_va_c)
+                b_idx += 1
+            if "level2_bipartite" in block_slices:
+                b_idx += 1
+            if "level2_epistasis" in block_slices:
+                E_tr_c, epi_all_c = score_oriented_epistasis_bank(c_maps_tr, gap_shells, reverse_complement=reverse_complement)
+                E_va_c, _ = score_oriented_epistasis_bank(c_maps_va, gap_shells, reverse_complement=reverse_complement)
+                sp2c = {sp: i for i, sp in enumerate(epi_all_c)}
+                ecols = [sp2c[sp] for sp in l2_epi_specs]
+                tr_blks_c[b_idx] = E_tr_c[:, ecols]
+                va_blks_c[b_idx] = E_va_c[:, ecols]
+                b_idx += 1
+            if "level25_reextract" in block_slices and cand_l25:
+                f25_tr_c = [score_monomer_pwm(oh_tr, p, reverse_complement=reverse_complement) for p in cand_l25]
+                f25_va_c = [score_monomer_pwm(oh_va, p, reverse_complement=reverse_complement) for p in cand_l25]
+                tr_blks_c[b_idx] = np.hstack(f25_tr_c)
+                va_blks_c[b_idx] = np.hstack(f25_va_c)
+            Xtr_c = np.hstack(tr_blks_c)
+            Xva_c = np.hstack(va_blks_c)
+            hd_c = _fit_joint_head(Xtr_c, y_tr, task, l2_reg=l2_reg)
+            pv_c = _predict_head(Xva_c, hd_c)
+            vl_c = _eval_val_loss(pv_c, y_va, task)
+            if vl_c < best_va_loss - 1e-5:
+                best_va_loss = vl_c
+                best_pack = (se_val, cand_l1, cand_l25, hd_c, pv_c)
+
+        if best_pack is not None:
+            best_se, l1_pwms, l25_pwms, final_head, pred_crys_va = best_pack
+            n_after = sum(int(np.sum(np.abs(p) > 1e-6)) for p in (l1_pwms + l25_pwms))
+            hypersphere_compression = dict(
+                applied=True,
+                best_se=float(best_se),
+                entries_before=int(n_before),
+                entries_after=int(n_after),
+                entries_total=int(n_total),
+                pct_zeroed=round(100.0 * (1.0 - float(n_after) / max(1, n_before)), 2),
+                val_loss_before=round(base_va_loss, 5),
+                val_loss_after=round(best_va_loss, 5),
+            )
+        else:
+            hypersphere_compression = dict(
+                applied=False, best_se=0.0, entries_before=int(n_before),
+                entries_after=int(n_before), entries_total=int(n_total), pct_zeroed=0.0,
+                val_loss_before=round(base_va_loss, 5), val_loss_after=round(base_va_loss, 5),
+            )
+
     # Optional 1-Bit Crystal + Fluid Val-MDL Gate (dense k-mer shrinkage Fluid!)
     fluid_head = None
     fluid_gate = None
@@ -948,6 +1026,7 @@ def fit_hierarchical_pwm(
         head=final_head,
         fluid_head=fluid_head,
         fluid_gate=fluid_gate,
+        hypersphere_compression=hypersphere_compression,
     )
 
 

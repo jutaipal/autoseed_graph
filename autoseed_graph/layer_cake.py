@@ -330,6 +330,86 @@ def _solve_binary_logistic(
     return np.concatenate([prev_w, opt.x]), float(prev_b)
 
 
+def _hypersphere_compress_readout_binary(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: List[int],
+    w: np.ndarray,
+    b: float,
+    l2_reg: float,
+    F_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    alpha: float,
+) -> Tuple[List[int], np.ndarray, float, int]:
+    """Post-Layer-Cake conformal hypersphere compression of readout weights (binary logistic)."""
+    if len(active_ids) < 2:
+        return active_ids, w, b, 0
+    X = F_tr[:, active_ids]
+    N, K = X.shape
+    p = _sigmoid(X @ w + b)
+    v = p * (1.0 - p)
+    H = (X.T * v[None, :]) @ X + (float(N) * l2_reg + 1e-6) * np.eye(K)
+    try:
+        se = np.sqrt(np.maximum(np.diag(np.linalg.inv(H)), 1e-12))
+    except np.linalg.LinAlgError:
+        return active_ids, w, b, 0
+    comp = compress_feature_hypersphere(w, se=se, alpha=alpha, mode="l1_soft")
+    keep = [j for j in range(K) if comp["nonzero_mask"][j]]
+    n_zeroed = K - len(keep)
+    if n_zeroed == 0 or not keep:
+        return active_ids, w, b, 0
+    cand_ids = [active_ids[j] for j in keep]
+    cand_w, cand_b = _solve_binary_logistic(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+    if F_va is not None and y_va is not None:
+        orig_bits = _nll_bits_binary(F_va[:, active_ids] @ w + b, y_va)
+        new_bits = _nll_bits_binary(F_va[:, cand_ids] @ cand_w + cand_b, y_va)
+        # Accept iff Two-Part Val MDL improves (each deleted weight saves >= 2 bits)
+        if new_bits > orig_bits + 2.0 * float(n_zeroed):
+            return active_ids, w, b, 0
+    return cand_ids, cand_w, cand_b, n_zeroed
+
+
+def _hypersphere_compress_readout_gaussian(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: List[int],
+    w: np.ndarray,
+    b: float,
+    l2_reg: float,
+    F_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    alpha: float,
+) -> Tuple[List[int], np.ndarray, float, int]:
+    """Post-Layer-Cake conformal hypersphere compression of readout weights (Gaussian ridge)."""
+    if len(active_ids) < 2:
+        return active_ids, w, b, 0
+    X = F_tr[:, active_ids]
+    N, K = X.shape
+    Xc = X - np.mean(X, axis=0, keepdims=True)
+    resid = y_tr - (X @ w + b)
+    sig2 = max(float(np.mean(resid * resid)), 1e-12)
+    H = (Xc.T @ Xc) + (float(N) * l2_reg + 1e-6) * np.eye(K)
+    try:
+        se = np.sqrt(np.maximum(sig2 * np.diag(np.linalg.inv(H)), 1e-12))
+    except np.linalg.LinAlgError:
+        return active_ids, w, b, 0
+    comp = compress_feature_hypersphere(w, se=se, alpha=alpha, mode="l1_soft")
+    keep = [j for j in range(K) if comp["nonzero_mask"][j]]
+    n_zeroed = K - len(keep)
+    if n_zeroed == 0 or not keep:
+        return active_ids, w, b, 0
+    cand_ids = [active_ids[j] for j in keep]
+    cand_w, cand_b = _solve_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+    if F_va is not None and y_va is not None:
+        yv = np.asarray(y_va, dtype=np.float64)
+        Xv = np.asarray(F_va, dtype=np.float64)
+        orig_bits = _nll_bits_gaussian(Xv[:, active_ids] @ w + b, yv)
+        new_bits = _nll_bits_gaussian(Xv[:, cand_ids] @ cand_w + cand_b, yv)
+        if new_bits > orig_bits + 2.0 * float(n_zeroed):
+            return active_ids, w, b, 0
+    return cand_ids, cand_w, cand_b, n_zeroed
+
+
 def layer_cake_fit_binary(
     F_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -349,6 +429,7 @@ def layer_cake_fit_binary(
     use_kraft_round_tax: bool = True,
     threshold_mode: str = "additive",
     null_mode: str = "model_score",
+    hypersphere_compress: bool = True,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Fits a clean Layer-Cake CMI model for binary classification/detection with:
@@ -456,11 +537,18 @@ def layer_cake_fit_binary(
             val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
         ))
 
+    n_hs_zeroed = 0
+    if hypersphere_compress and joint_solve and len(active_ids) >= 2:
+        active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+        )
+
     return dict(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
         n_layers=len(history),
+        n_hypersphere_zeroed=int(n_hs_zeroed),
         stop_reason=stop_reason,
         history=history,
     )
@@ -791,6 +879,7 @@ def layer_cake_fit_gaussian(
     threshold_mode: str = "additive",
     n_null: int = 39,
     alpha: float = 0.05,
+    hypersphere_compress: bool = True,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Clean Layer-Cake CMI peeling for continuous Gaussian regression with exact residual-permutation
@@ -880,11 +969,18 @@ def layer_cake_fit_gaussian(
             val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
         ))
 
+    n_hs_zeroed = 0
+    if hypersphere_compress and joint_solve and len(active_ids) >= 2:
+        active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_gaussian(
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+        )
+
     return dict(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
         n_layers=len(history),
+        n_hypersphere_zeroed=int(n_hs_zeroed),
         stop_reason=stop_reason,
         history=history,
     )
