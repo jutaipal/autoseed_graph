@@ -7,12 +7,12 @@ pruning ratios, and forced fixed-count residual birth with a clean information-t
    Mutual Information ``N * I(Y; phi_m | P^(l-1))`` in bits for every inactive candidate feature
    given the current layer's predictive logits, and calibrate the search-wide sampling-error
    floor via a Rademacher wild bootstrap (preserving per-sample variance and cross-feature
-   correlations under the exact null ``I(Y; phi | P) = 0``) plus optional Kraft/rule bit cost.
-2. ``layer_cake_fit_binary`` / ``layer_cake_fit_multiclass`` run iterative peeling
-   ``Layer 1 -> Layer 2 -> ...`` with optional **Joint Back-Solve** (re-solving all active layers
-   together + explaining-away pruning of shrunk earlier features) and automatic stopping when
-   remaining CMI drops below the search-calibrated sampling-error floor (or validation MDL/NLL
-   stops improving).
+   correlations under the exact null ``I(Y; phi | P) = 0``), plus a telescoping Kraft round
+   tax ``log2(l * (l + 1))`` and explicit additive rule bit cost.
+2. ``layer_cake_fit_binary`` runs iterative peeling ``Layer 1 -> Layer 2 -> ...`` with
+   telescoping Kraft FWER conservation, optional **Joint Back-Solve** (re-solving all active
+   layers together + explaining-away pruning of shrunk earlier features), and strict validation
+   stopping when a candidate layer fails to improve held-out NLL by ``min_val_gain_bits``.
 3. ``crystal_fluid_mdl_gate`` implements the 1-bit Val-MDL switch between a compact interpretable
    Crystal Layer-Cake model and a Crystal+Fluid blend.
 """
@@ -45,14 +45,37 @@ def _nll_bits_multiclass(logits: np.ndarray, y: np.ndarray) -> float:
     return float(np.sum(lse - logits[np.arange(len(y)), y])) / math.log(2.0)
 
 
+def _combine_threshold(
+    floor_bits: float,
+    costs: np.ndarray,
+    round_tax_bits: float,
+    threshold_mode: str,
+) -> np.ndarray:
+    """Combine Rademacher sampling floor, telescoping Kraft round tax, and rule description cost.
+
+    - ``threshold_mode='additive'`` (default): ``(floor_bits + round_tax_bits) + costs``.
+      Requires signal to exceed the calibrated noise floor *and* pay the rule bit cost.
+    - ``threshold_mode='max'``: ``np.maximum(floor_bits + round_tax_bits, costs)``.
+      Use only when ``rule_bits`` already subsumes the search-wide multiplicity floor.
+    """
+    eff_floor = float(floor_bits) + float(round_tax_bits)
+    if threshold_mode == "additive":
+        return eff_floor + costs
+    if threshold_mode == "max":
+        return np.maximum(eff_floor, costs)
+    raise ValueError(f"Unknown threshold_mode={threshold_mode!r}; expected 'additive' or 'max'.")
+
+
 def cmi_screen_binary(
     logits: np.ndarray,
     F: np.ndarray,
     y: np.ndarray,
     active_set: Set[int],
     rule_bits: Optional[np.ndarray] = None,
-    n_null: int = 24,
+    n_null: int = 39,
     alpha: float = 0.05,
+    round_tax_bits: float = 0.0,
+    threshold_mode: str = "additive",
     seed: int = 0,
 ) -> Dict[str, object]:
     """Exact 1-step Fisher CMI (bits) + Rademacher wild-bootstrap sampling-error floor (binary)."""
@@ -80,13 +103,19 @@ def cmi_screen_binary(
     floor_bits = float(null_sorted[q_idx])
 
     costs = np.zeros(M, dtype=np.float64) if rule_bits is None else np.asarray(rule_bits, dtype=np.float64)
-    threshold = np.maximum(floor_bits, costs)
+    threshold = _combine_threshold(floor_bits, costs, round_tax_bits, threshold_mode)
     net_bits = cmi_bits - threshold
     if active_set:
         idx = list(active_set)
         net_bits[idx] = -1e18
         cmi_bits[idx] = 0.0
-    return dict(cmi_bits=cmi_bits, net_bits=net_bits, floor_bits=floor_bits)
+    return dict(
+        cmi_bits=cmi_bits,
+        net_bits=net_bits,
+        floor_bits=floor_bits,
+        round_tax_bits=float(round_tax_bits),
+        threshold_bits=threshold,
+    )
 
 
 def cmi_screen_multiclass(
@@ -95,8 +124,10 @@ def cmi_screen_multiclass(
     y: np.ndarray,
     active_set: Set[int],
     rule_bits: Optional[np.ndarray] = None,
-    n_null: int = 16,
+    n_null: int = 39,
     alpha: float = 0.05,
+    round_tax_bits: float = 0.0,
+    threshold_mode: str = "additive",
     seed: int = 0,
 ) -> Dict[str, object]:
     """Exact 1-step Fisher CMI (bits) + Rademacher wild-bootstrap floor (multiclass F: (N, M, C))."""
@@ -127,13 +158,19 @@ def cmi_screen_multiclass(
     floor_bits = float(null_sorted[q_idx])
 
     costs = np.zeros(M, dtype=np.float64) if rule_bits is None else np.asarray(rule_bits, dtype=np.float64)
-    threshold = np.maximum(floor_bits, costs)
+    threshold = _combine_threshold(floor_bits, costs, round_tax_bits, threshold_mode)
     net_bits = cmi_bits - threshold
     if active_set:
         idx = list(active_set)
         net_bits[idx] = -1e18
         cmi_bits[idx] = 0.0
-    return dict(cmi_bits=cmi_bits, net_bits=net_bits, floor_bits=floor_bits)
+    return dict(
+        cmi_bits=cmi_bits,
+        net_bits=net_bits,
+        floor_bits=floor_bits,
+        round_tax_bits=float(round_tax_bits),
+        threshold_bits=threshold,
+    )
 
 
 def _solve_binary_logistic(
@@ -186,13 +223,27 @@ def layer_cake_fit_binary(
     prune_tol: float = 0.015,
     max_corr: float = 0.85,
     l2_reg: float = 0.02,
-    val_tol_bits: float = 1.0,
-    n_null: int = 24,
+    min_val_gain_bits: float = 0.0,
+    val_tol_bits: Optional[float] = None,
+    n_null: int = 39,
     alpha: float = 0.05,
+    use_kraft_round_tax: bool = True,
+    threshold_mode: str = "additive",
     seed: int = 0,
 ) -> Dict[str, object]:
-    """Fits a clean Layer-Cake CMI model for binary classification/detection with automatic
-    Rademacher sampling-error stopping and Joint Back-Solve + explaining-away pruning."""
+    """Fits a clean Layer-Cake CMI model for binary classification/detection with:
+    - Rademacher sampling-error floor + telescoping Kraft round tax ``log2(layer * (layer + 1))``
+      conserving multi-round FWER across adaptive layers (``sum_l 1/(l*(l+1)) = 1``),
+    - Explicit additive threshold ``floor_bits + round_tax_bits + rule_bits`` (or ``'max'``),
+    - Joint Back-Solve + explaining-away pruning, and
+    - Strict validation stopping: rejects any layer that fails to improve held-out NLL by
+      ``min_val_gain_bits`` (``val_tol_bits`` is accepted as a backwards-compatible alias).
+    """
+    if val_tol_bits is not None:
+        min_val_gain_bits = float(val_tol_bits)
+    if min_val_gain_bits < 0.0:
+        raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
+
     F_tr = np.asarray(F_tr, dtype=np.float64)
     y_tr = np.asarray(y_tr, dtype=np.float64)
     N_tr, M = F_tr.shape
@@ -203,15 +254,21 @@ def layer_cake_fit_binary(
     w = np.zeros(0, dtype=np.float64)
     b = b0
     lg_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = _nll_bits_binary(np.full(len(y_va), b0), y_va) if F_va is not None else math.inf
+    best_va_bits = (
+        _nll_bits_binary(np.full(len(y_va), b0), y_va)
+        if (F_va is not None and y_va is not None)
+        else math.inf
+    )
 
     history = []
     stop_reason = "max_layers_reached"
 
     for layer in range(1, max_layers + 1):
+        round_tax = math.log2(layer * (layer + 1)) if use_kraft_round_tax else 0.0
         scr = cmi_screen_binary(
             lg_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
-            n_null=n_null, alpha=alpha, seed=seed + 97 * layer,
+            n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
+            threshold_mode=threshold_mode, seed=seed + 97 * layer,
         )
         net = scr["net_bits"]
         order = np.argsort(-net)
@@ -257,10 +314,14 @@ def layer_cake_fit_binary(
         if F_va is not None and y_va is not None:
             lg_va_c = F_va[:, cand_ids] @ cand_w + cand_b
             va_bits = _nll_bits_binary(lg_va_c, y_va)
-            if va_bits > best_va_bits + val_tol_bits:
+            # Strict improvement gate (fixed inverted sign!):
+            # at min_val_gain_bits == 0.0, require strict improvement (va_bits < best_va_bits);
+            # at min_val_gain_bits > 0.0, require va_bits <= best_va_bits - min_val_gain_bits.
+            no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
+            if no_gain:
                 stop_reason = f"val_sampling_floor_at_layer_{layer}"
                 break
-            best_va_bits = min(best_va_bits, va_bits)
+            best_va_bits = va_bits
 
         active_ids, w, b = cand_ids, cand_w, cand_b
         lg_tr = F_tr[:, active_ids] @ w + b
@@ -269,6 +330,7 @@ def layer_cake_fit_binary(
             n_active=len(active_ids),
             n_pruned=n_pruned,
             floor_bits=round(float(scr["floor_bits"]), 3),
+            round_tax_bits=round(float(round_tax), 3),
             top_cmi_bits=round(float(scr["cmi_bits"][picked[0]]), 3),
             val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
         ))

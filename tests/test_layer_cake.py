@@ -82,3 +82,101 @@ def test_crystal_fluid_mdl_gate():
     fluid_strong = (2 * y - 1) * 2.5
     g2 = ag.crystal_fluid_mdl_gate(crys_weak, fluid_strong, y)
     assert g2["use_fluid"] and g2["alpha"] > 0.5 and g2["net_val_mdl_gain_bits"] > 50.0
+
+
+def test_validation_stopping_rejects_worsening_layer():
+    """Regression for Catch 1: a layer that worsens validation NLL (even by < 1.0 bit)
+    must be rejected instead of accepted by an inverted +val_tol_bits sign."""
+    rng = np.random.default_rng(77)
+    N_tr, N_va, M = 500, 250, 12
+    F_tr = rng.standard_normal((N_tr, M))
+    F_va = rng.standard_normal((N_va, M))
+    # Feature 0 is genuinely strong on BOTH train and val (selected at Layer 1)
+    lg_tr = 2.4 * F_tr[:, 0]
+    lg_va = 2.4 * F_va[:, 0]
+    p_tr = 1.0 / (1.0 + np.exp(-lg_tr))
+    p_va = 1.0 / (1.0 + np.exp(-lg_va))
+    y_tr = (rng.random(N_tr) < p_tr).astype(np.float64)
+    y_va = (rng.random(N_va) < p_va).astype(np.float64)
+    # Feature 1 correlates strongly with Layer-1 train residuals ONLY (weaker than F0 at Layer 1,
+    # strongest residual candidate at Layer 2), and has inverted sign on val so adding it worsens val NLL!
+    r_tr = y_tr - p_tr
+    r_va = y_va - p_va
+    F_tr[:, 1] = 1.6 * r_tr + 0.35 * rng.standard_normal(N_tr)
+    F_va[:, 1] = -0.35 * r_va + 1.0 * rng.standard_normal(N_va)
+
+    res = ag.layer_cake_fit_binary(
+        F_tr, y_tr, F_va, y_va, max_layers=4, per_layer_k=1,
+        min_val_gain_bits=0.0, n_null=39, alpha=0.05, seed=77,
+    )
+    # Feature 0 accepted at Layer 1; spurious Feature 1 rejected at Layer 2 by validation stopping!
+    assert res["active_ids"] == [0], f"Expected only [0], got {res}"
+    assert "val_sampling_floor_at_layer_2" == res["stop_reason"]
+
+    # Backwards-compatible alias val_tol_bits=1.0 must ALSO reject (require >= 1.0b val gain, not accept +1.0b worse!)
+    res_alias = ag.layer_cake_fit_binary(
+        F_tr, y_tr, F_va, y_va, max_layers=4, per_layer_k=1,
+        val_tol_bits=1.0, n_null=39, alpha=0.05, seed=77,
+    )
+    assert res_alias["active_ids"] == [0], f"val_tol_bits alias accepted worsening layer: {res_alias}"
+    assert "val_sampling_floor_at_layer_2" == res_alias["stop_reason"]
+
+
+def test_telescoping_kraft_round_tax_and_default_n_null():
+    """Regression for Catch 2: telescoping Kraft round tax log2(l*(l+1)) grows across layers
+    and conserves multi-layer FWER; default n_null == 39."""
+    import inspect, math
+
+    assert inspect.signature(ag.cmi_screen_binary).parameters["n_null"].default == 39
+    assert inspect.signature(ag.cmi_screen_multiclass).parameters["n_null"].default == 39
+    assert inspect.signature(ag.layer_cake_fit_binary).parameters["n_null"].default == 39
+
+    # Check round_tax_bits logged across multi-layer recovery
+    rng = np.random.default_rng(42)
+    N, M = 1200, 30
+    F_tr = rng.standard_normal((N, M))
+    lg = 2.0 * F_tr[:, 2] - 1.5 * F_tr[:, 7] + 1.0 * F_tr[:, 15]
+    y_tr = (rng.random(N) < 1.0 / (1.0 + np.exp(-lg))).astype(np.float64)
+    res = ag.layer_cake_fit_binary(
+        F_tr, y_tr, max_layers=5, per_layer_k=1, use_kraft_round_tax=True, seed=42
+    )
+    assert len(res["history"]) >= 3
+    for h in res["history"]:
+        l = h["layer"]
+        assert abs(h["round_tax_bits"] - round(math.log2(l * (l + 1)), 3)) < 1e-3
+
+    # Multi-layer (12 layers) pure-null FWER stays tightly conserved with Kraft round tax
+    fp = 0
+    for s in range(25):
+        r2 = np.random.default_rng(3000 + s)
+        Fn = r2.standard_normal((300, 25))
+        yn = r2.integers(0, 2, size=300).astype(np.float64)
+        out = ag.layer_cake_fit_binary(Fn, yn, max_layers=12, per_layer_k=3, use_kraft_round_tax=True, seed=s)
+        if out["n_layers"] > 0:
+            fp += 1
+    assert fp <= 2, f"12-layer pure-null FWER drifted with Kraft round tax: {fp}/25"
+
+
+def test_additive_vs_max_threshold_mode():
+    """Regression for Catch 3: default additive threshold requires floor + round_tax + rule_bits,
+    while explicit threshold_mode='max' takes max(floor + round_tax, rule_bits)."""
+    rng = np.random.default_rng(19)
+    N, M = 400, 20
+    F = rng.standard_normal((N, M))
+    y = rng.integers(0, 2, size=N).astype(np.float64)
+    # Plant a moderate signal in feature 0 (~14-18 bits CMI, above ~8-10b floor alone)
+    F[:, 0] = (2 * y - 1) * 0.28 + rng.standard_normal(N)
+    logits = np.zeros(N)
+
+    # First check raw floor & feature 0 CMI with zero rule cost
+    s0 = ag.cmi_screen_binary(logits, F, y, set(), rule_bits=None, n_null=39, seed=19)
+    cmi0 = float(s0["cmi_bits"][0])
+    fl0 = float(s0["floor_bits"])
+    assert cmi0 > fl0 + 1.0
+
+    # Set rule_bits just below cmi0 (so cmi0 > floor AND cmi0 > rule_bits, yet cmi0 < floor + rule_bits!)
+    rb = np.full(M, max(fl0, cmi0 - 0.5))
+    s_add = ag.cmi_screen_binary(logits, F, y, set(), rule_bits=rb, n_null=39, threshold_mode="additive", seed=19)
+    s_max = ag.cmi_screen_binary(logits, F, y, set(), rule_bits=rb, n_null=39, threshold_mode="max", seed=19)
+    assert s_add["net_bits"][0] < 0.0, "Additive mode must reject candidate that cannot pay floor + rule_bits"
+    assert s_max["net_bits"][0] > 0.0, "Explicit max mode must accept when cmi > max(floor, rule_bits)"

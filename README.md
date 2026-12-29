@@ -75,6 +75,13 @@ Around this core:
   $SE(d)$ fiber-permutation (`(label, frame)`) spatial null calibration, filters trivial 1-hop
   homotypic smoothness repeats, and scores discovered `k = 2, 3` motifs via additive soft
   matrix-trace contractions.
+- **Layer-Cake CMI peeling & Crystal/Fluid MDL gate** (`cmi_screen_binary`, `cmi_screen_multiclass`,
+  `layer_cake_fit_binary`, `crystal_fluid_mdl_gate`): iterative conditional mutual information
+  peeling calibrated by Rademacher wild-bootstrap sampling-error floors (`n_null=39`), telescoping
+  Kraft round tax $\log_2(\ell(\ell+1))$ for multi-layer FWER conservation, explicit additive
+  noise + rule bit thresholds (`threshold_mode="additive"|"max"`), Joint Back-Solve with
+  explaining-away pruning, strict held-out validation stopping (`min_val_gain_bits`), and a 1-bit
+  Val-MDL switch between compact interpretable Crystal models and Crystal+Fluid blends.
 - **Collapsing twins** (`collapse_twins`): nodes with the same label and identical labelled neighbours
   (genes of one operon, or all targets of a TF that have no other regulator) are merged into one node
   with a multiplicity before mining, so motifs describe distinct building blocks rather than copies.
