@@ -45,25 +45,42 @@ def _nll_bits_multiclass(logits: np.ndarray, y: np.ndarray) -> float:
     return float(np.sum(lse - logits[np.arange(len(y)), y])) / math.log(2.0)
 
 
+def _kraft_round_tax(layer: int, use_kraft_round_tax: bool) -> float:
+    """Layer-1-free telescoping Kraft round tax conserving multi-layer FWER.
+
+    - Layer 1 (`layer <= 1`): ``0.0`` bits — the permutation / conditional-score ``floor_bits``
+      already calibrates Layer-1 FWER at ``alpha`` (and under the global null ``H_0``, Layer 2
+      is never entered unless Layer 1 rejects), so charging ``+1.0`` bit on Layer 1 only
+      starves small-N recall without improving global null FWER.
+    - Layers ``l >= 2``: ``log2(l * (l - 1))`` bits (``1.0b`` at Layer 2, ``2.585b`` at Layer 3,
+      ...), satisfying the exact telescoping Kraft sum ``sum_{l>=2} 1 / (l * (l - 1)) = 1``.
+    """
+    if not use_kraft_round_tax or layer <= 1:
+        return 0.0
+    return math.log2(float(layer * (layer - 1)))
+
+
 def _combine_threshold(
     floor_bits: float,
     costs: np.ndarray,
     round_tax_bits: float,
     threshold_mode: str,
 ) -> np.ndarray:
-    """Combine Rademacher sampling floor, telescoping Kraft round tax, and rule description cost.
+    """Combine calibrated sampling floor, telescoping Kraft round tax, and rule description cost.
 
-    - ``threshold_mode='additive'`` (default): ``(floor_bits + round_tax_bits) + costs``.
-      Requires signal to exceed the calibrated noise floor *and* pay the rule bit cost.
-    - ``threshold_mode='max'``: ``np.maximum(floor_bits + round_tax_bits, costs)``.
-      Use only when ``rule_bits`` already subsumes the search-wide multiplicity floor.
+    - ``threshold_mode='max'`` (default): ``np.maximum(floor_bits + round_tax_bits, costs)``.
+      Prevents double-counting M-way search multiplicity when ``rule_bits`` already encodes
+      ``log2(M) + complexity`` alongside the M-wide permutation ``floor_bits``.
+    - ``threshold_mode='additive'``: ``(floor_bits + round_tax_bits) + costs``.
+      Strict two-part MDL requiring signal to pay rule description cost *on top of* the full
+      search-wide sampling-error floor (recommended only for high-N strict MDL compression).
     """
     eff_floor = float(floor_bits) + float(round_tax_bits)
-    if threshold_mode == "additive":
-        return eff_floor + costs
     if threshold_mode == "max":
         return np.maximum(eff_floor, costs)
-    raise ValueError(f"Unknown threshold_mode={threshold_mode!r}; expected 'additive' or 'max'.")
+    if threshold_mode == "additive":
+        return eff_floor + costs
+    raise ValueError(f"Unknown threshold_mode={threshold_mode!r}; expected 'max' or 'additive'.")
 
 
 def cmi_screen_binary(
@@ -75,7 +92,7 @@ def cmi_screen_binary(
     n_null: int = 39,
     alpha: float = 0.05,
     round_tax_bits: float = 0.0,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
     null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
@@ -174,7 +191,7 @@ def cmi_screen_multiclass(
     n_null: int = 39,
     alpha: float = 0.05,
     round_tax_bits: float = 0.0,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
     null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
@@ -330,6 +347,131 @@ def _solve_binary_logistic(
     return np.concatenate([prev_w, opt.x]), float(prev_b)
 
 
+def _loo_bits_binary_logistic(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: Sequence[int],
+    w: np.ndarray,
+    b: float,
+    l2_reg: float,
+) -> float:
+    """Fast 1-step Newton / Pregibon (1981) approximate LOO NLL in bits for L2 logistic regression.
+
+    Avoids sample starvation when ``N < 150`` and ``F_va is None``: uses exact LOO intercept logits
+    for ``K == 0`` and Sherman-Morrison hat-diagonal leverage ``h_ii = v_i * (x_i^T H^{-1} x_i)``
+    for ``K >= 1`` (formulated via ``q_i = x_i^T H^{-1} x_i`` without dividing by ``v_i``).
+    """
+    N = len(y_tr)
+    if N <= 2:
+        return _nll_bits_binary(np.full(N, float(b)), y_tr)
+    if len(active_ids) == 0:
+        n_pos = float(np.sum(y_tr))
+        p_loo = np.clip((n_pos - y_tr) / float(N - 1), 1e-6, 1.0 - 1e-6)
+        return _nll_bits_binary(np.log(p_loo / (1.0 - p_loo)), y_tr)
+    X = F_tr[:, active_ids]
+    K = X.shape[1]
+    eta = X @ w + float(b)
+    p = _sigmoid(eta)
+    v = p * (1.0 - p)
+    X_aug = np.column_stack([np.ones(N, dtype=np.float64), X])
+    reg = np.zeros(K + 1, dtype=np.float64)
+    reg[1:] = float(N) * float(l2_reg)
+    H = (X_aug.T * v[None, :]) @ X_aug + np.diag(reg + 1e-6)
+    try:
+        Z = np.linalg.solve(H, X_aug.T)  # (K+1, N)
+    except np.linalg.LinAlgError:
+        Z = np.linalg.pinv(H) @ X_aug.T
+    q = np.sum(X_aug * Z.T, axis=1)  # x_i^T H^{-1} x_i >= 0
+    h = np.clip(v * q, 0.0, 1.0 - 1e-4)
+    eta_loo = np.clip(eta - ((y_tr - p) * q) / (1.0 - h), -30.0, 30.0)
+    return _nll_bits_binary(eta_loo, y_tr)
+
+
+def _kfold_bits_binary_logistic(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: Sequence[int],
+    l2_reg: float,
+    n_folds: int = 5,
+    seed: int = 0,
+) -> float:
+    """Stratified K-fold cross-validated binary NLL in bits (exact out-of-fold evaluation)."""
+    N = len(y_tr)
+    K_fold = min(max(2, int(n_folds)), N)
+    rng = np.random.default_rng(seed)
+    pos_idx = rng.permutation(np.where(y_tr > 0.5)[0])
+    neg_idx = rng.permutation(np.where(y_tr <= 0.5)[0])
+    fold_ids = np.zeros(N, dtype=np.int64)
+    for k_i, idx in enumerate(pos_idx):
+        fold_ids[idx] = k_i % K_fold
+    for k_i, idx in enumerate(neg_idx):
+        fold_ids[idx] = k_i % K_fold
+    oof_lg = np.zeros(N, dtype=np.float64)
+    for fk in range(K_fold):
+        va_m = fold_ids == fk
+        tr_m = ~va_m
+        if not np.any(va_m) or not np.any(tr_m):
+            continue
+        if len(active_ids) == 0:
+            p0 = float(np.clip(np.mean(y_tr[tr_m]), 1e-6, 1.0 - 1e-6))
+            oof_lg[va_m] = math.log(p0 / (1.0 - p0))
+        else:
+            wk, bk = _solve_binary_logistic(F_tr[tr_m], y_tr[tr_m], active_ids, l2_reg=l2_reg)
+            oof_lg[va_m] = F_tr[va_m][:, active_ids] @ wk + bk
+    return _nll_bits_binary(oof_lg, y_tr)
+
+
+def _loo_bits_gaussian_ridge(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    active_ids: Sequence[int],
+    l2_reg: float,
+) -> float:
+    """Exact analytical PRESS / Leave-One-Out Gaussian NLL in bits via hat-matrix diagonal.
+
+    For Ridge regression with unpenalized intercept (``Xc = X - mean(X)``, ``1 ⊥ Xc``),
+    uses the exact primal identity ``h_ii = 1/N + x_{c,i}^T (Xc^T Xc + N*l2*I)^{-1} x_{c,i}``
+    when ``K <= N``, and the exact Woodbury dual identity ``G = Xc Xc^T + N*l2*I_N``,
+    ``h_ii = 1/N + 1 - N*l2*(G^{-1})_{ii}`` when ``K > N`` (sub-millisecond even at ``M=638, N=44``).
+    """
+    N = len(y_tr)
+    if N <= 2:
+        return _nll_bits_gaussian(np.full(N, float(np.mean(y_tr))), y_tr)
+    y_mu = float(np.mean(y_tr))
+    if len(active_ids) == 0:
+        r_loo = (y_tr - y_mu) * (float(N) / float(N - 1))
+        mse_loo = max(float(np.mean(r_loo * r_loo)), 1e-12)
+        return 0.5 * float(N) * math.log2(mse_loo)
+    X = F_tr[:, active_ids]
+    K = X.shape[1]
+    x_mu = np.mean(X, axis=0)
+    Xc = X - x_mu
+    yc = y_tr - y_mu
+    lam = float(N) * float(l2_reg)
+    if K > N and lam > 1e-12:
+        G = (Xc @ Xc.T) + lam * np.eye(N, dtype=np.float64)
+        try:
+            G_inv = np.linalg.inv(G)
+        except np.linalg.LinAlgError:
+            G_inv = np.linalg.pinv(G)
+        resid = lam * (G_inv @ yc)
+        h = np.clip((1.0 / float(N)) + 1.0 - lam * np.diag(G_inv), 0.0, 1.0 - 1e-4)
+    else:
+        A = (Xc.T @ Xc) + lam * np.eye(K, dtype=np.float64)
+        try:
+            w = np.linalg.solve(A, Xc.T @ yc)
+            Z = np.linalg.solve(A, Xc.T)  # (K, N)
+        except np.linalg.LinAlgError:
+            A_inv = np.linalg.pinv(A)
+            w = A_inv @ (Xc.T @ yc)
+            Z = A_inv @ Xc.T
+        resid = yc - Xc @ w
+        h = np.clip((1.0 / float(N)) + np.sum(Xc * Z.T, axis=1), 0.0, 1.0 - 1e-4)
+    r_loo = resid / (1.0 - h)
+    mse_loo = max(float(np.mean(r_loo * r_loo)), 1e-12)
+    return 0.5 * float(N) * math.log2(mse_loo)
+
+
 def _hypersphere_compress_readout_binary(
     F_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -340,6 +482,7 @@ def _hypersphere_compress_readout_binary(
     F_va: Optional[np.ndarray],
     y_va: Optional[np.ndarray],
     alpha: float,
+    val_mode_used: str = "none",
 ) -> Tuple[List[int], np.ndarray, float, int]:
     """Post-Layer-Cake conformal hypersphere compression of readout weights (binary logistic)."""
     if len(active_ids) < 2:
@@ -366,6 +509,11 @@ def _hypersphere_compress_readout_binary(
         # Accept iff Two-Part Val MDL improves (each deleted weight saves >= 2 bits)
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
+    elif val_mode_used == "loo":
+        orig_bits = _loo_bits_binary_logistic(F_tr, y_tr, active_ids, w, b, l2_reg)
+        new_bits = _loo_bits_binary_logistic(F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg)
+        if new_bits > orig_bits + 2.0 * float(n_zeroed):
+            return active_ids, w, b, 0
     return cand_ids, cand_w, cand_b, n_zeroed
 
 
@@ -379,6 +527,7 @@ def _hypersphere_compress_readout_gaussian(
     F_va: Optional[np.ndarray],
     y_va: Optional[np.ndarray],
     alpha: float,
+    val_mode_used: str = "none",
 ) -> Tuple[List[int], np.ndarray, float, int]:
     """Post-Layer-Cake conformal hypersphere compression of readout weights (Gaussian ridge)."""
     if len(active_ids) < 2:
@@ -407,7 +556,228 @@ def _hypersphere_compress_readout_gaussian(
         new_bits = _nll_bits_gaussian(Xv[:, cand_ids] @ cand_w + cand_b, yv)
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
+    elif val_mode_used == "loo":
+        orig_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, active_ids, l2_reg)
+        new_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg)
+        if new_bits > orig_bits + 2.0 * float(n_zeroed):
+            return active_ids, w, b, 0
     return cand_ids, cand_w, cand_b, n_zeroed
+
+
+def _fit_soft_floor_binary(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    F_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    rule_bits: Optional[np.ndarray],
+    l2_reg: float,
+    n_null: int,
+    alpha: float,
+    threshold_mode: str,
+    null_mode: str,
+    val_mode_used: str,
+    soft_floor_temp: float,
+    soft_floor_min_prob: float,
+    seed: int,
+) -> Dict[str, object]:
+    """Empirical-Bayes soft-floor shrinkage for binary classification (small-N / shifted regimes).
+
+    Replaces the hard 0/1 CMI selection cliff with smooth posterior prior-variance weights
+    ``pi_m = sigmoid((cmi_bits_m - gamma * threshold_m) / soft_floor_temp)``, scaling
+    standardized features by ``sqrt(pi_m)`` (effective per-feature L2 penalty ``l2 / pi_m``)
+    and selecting ``(gamma, l2)`` via hold-out or analytical Newton-LOO validation.
+    """
+    N_tr, M = F_tr.shape
+    p0 = float(np.clip(np.mean(y_tr), 1e-6, 1.0 - 1e-6))
+    b0 = math.log(p0 / (1.0 - p0))
+    scr = cmi_screen_binary(
+        np.full(N_tr, b0, dtype=np.float64), F_tr, y_tr, set(), rule_bits=rule_bits,
+        n_null=n_null, alpha=alpha, round_tax_bits=0.0,
+        threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 97,
+    )
+    cmi = scr["cmi_bits"]
+    thr = scr["threshold_bits"]
+    temp = max(float(soft_floor_temp), 0.25)
+    # Cap logistic candidate pool at top 256 by CMI for speed when M >> N
+    top_ids = np.argsort(-cmi)[:min(M, 256)]
+    if float(soft_floor_min_prob) > 0.0:
+        pi_check = _sigmoid((cmi[top_ids] - 0.35 * thr[top_ids]) / temp)
+        top_ids = top_ids[pi_check >= float(soft_floor_min_prob)]
+    cand_ids = [int(i) for i in top_ids]
+    if not cand_ids:
+        return dict(
+            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
+            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+        )
+    X_sub = F_tr[:, cand_ids]
+    mu = np.mean(X_sub, axis=0)
+    sd = np.std(X_sub, axis=0)
+    sd = np.where(sd > 1e-8, sd, 1.0)
+    Xs = (X_sub - mu[None, :]) / sd[None, :]
+    cmi_sub = cmi[cand_ids]
+    thr_sub = thr[cand_ids]
+    all_idx = list(range(len(cand_ids)))
+
+    use_tuning = val_mode_used in ("holdout", "loo", "kfold")
+    gamma_grid = (0.35, 0.70, 1.0) if use_tuning else (0.70,)
+    l2_grid = sorted({max(float(l2_reg), 0.05), 0.05, 0.2, 0.5, 1.5, 5.0}) if use_tuning else [max(float(l2_reg), 0.1)]
+    best_bits = math.inf
+    best_pack = None
+    for gamma in gamma_grid:
+        pi_sub = _sigmoid((cmi_sub - gamma * thr_sub) / temp)
+        scale_sub = np.sqrt(np.maximum(pi_sub, 1e-4))
+        X_eb = Xs * scale_sub[None, :]
+        for l2_c in l2_grid:
+            w_eb, b_eb = _solve_binary_logistic(X_eb, y_tr, all_idx, l2_reg=l2_c)
+            if val_mode_used == "holdout" and F_va is not None and y_va is not None:
+                w_raw = w_eb * (scale_sub / sd)
+                b_raw = b_eb - float(np.dot(mu, w_raw))
+                vb = _nll_bits_binary(F_va[:, cand_ids] @ w_raw + b_raw, y_va)
+            elif val_mode_used == "loo":
+                vb = _loo_bits_binary_logistic(X_eb, y_tr, all_idx, w_eb, b_eb, l2_c)
+            elif val_mode_used == "kfold":
+                vb = _kfold_bits_binary_logistic(X_eb, y_tr, all_idx, l2_c, seed=seed)
+            else:
+                vb = _nll_bits_binary(X_eb @ w_eb + b_eb, y_tr)
+            if vb < best_bits:
+                best_bits = vb
+                best_pack = (gamma, l2_c, scale_sub, w_eb, b_eb)
+
+    best_gamma, best_l2, best_scale, best_w_eb, best_b_eb = best_pack
+    w_out = best_w_eb * (best_scale / sd)
+    b_out = float(best_b_eb) - float(np.dot(mu, w_out))
+    pi_full = _sigmoid((cmi - best_gamma * thr) / temp)
+    top_id = int(cand_ids[int(np.argmax(cmi_sub))])
+    return dict(
+        active_ids=cand_ids,
+        weights=w_out,
+        bias=float(b_out),
+        n_layers=1,
+        n_hypersphere_zeroed=0,
+        stop_reason="soft_floor_eb_fit",
+        val_mode_used=val_mode_used,
+        soft_probs=pi_full,
+        selected_l2_reg=best_l2,
+        selected_center_frac=best_gamma,
+        history=[dict(
+            layer=1,
+            n_active=len(cand_ids),
+            n_pruned=0,
+            floor_bits=round(float(scr["floor_bits"]), 3),
+            round_tax_bits=0.0,
+            top_cmi_bits=round(float(cmi[top_id]), 3),
+            val_bits=round(best_bits, 2) if math.isfinite(best_bits) else None,
+        )],
+    )
+
+
+def _fit_soft_floor_gaussian(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    F_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    rule_bits: Optional[np.ndarray],
+    l2_reg: float,
+    n_null: int,
+    alpha: float,
+    threshold_mode: str,
+    val_mode_used: str,
+    soft_floor_temp: float,
+    soft_floor_min_prob: float,
+    seed: int,
+) -> Dict[str, object]:
+    """Empirical-Bayes soft-floor shrinkage for Gaussian regression (small-N / shifted regimes).
+
+    Eliminates the hard 0/1 feature-selection cliff under distribution shift by weighting
+    standardized features smoothly by ``sqrt(pi_m)`` where
+    ``pi_m = sigmoid((cmi_bits_m - gamma * threshold_m) / temp)`` (effective per-feature Ridge
+    penalty ``l2 / pi_m``), selecting ``(gamma, l2)`` via exact analytical PRESS LOO (Woodbury
+    dual fast path when ``M > N``) or held-out validation.
+    """
+    N_tr, M = F_tr.shape
+    b0 = float(np.mean(y_tr))
+    scr = cmi_screen_gaussian(
+        np.full(N_tr, b0, dtype=np.float64), F_tr, y_tr, set(), rule_bits=rule_bits,
+        n_null=n_null, alpha=alpha, round_tax_bits=0.0,
+        threshold_mode=threshold_mode, seed=seed + 97,
+    )
+    cmi = scr["cmi_bits"]
+    thr = scr["threshold_bits"]
+    temp = max(float(soft_floor_temp), 0.25)
+    if float(soft_floor_min_prob) > 0.0:
+        pi_check = _sigmoid((cmi - 0.35 * thr) / temp)
+        cand_ids = [int(i) for i in np.where(pi_check >= float(soft_floor_min_prob))[0]]
+    else:
+        cand_ids = list(range(M))
+    if not cand_ids:
+        return dict(
+            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
+            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+        )
+    X_sub = F_tr[:, cand_ids]
+    mu = np.mean(X_sub, axis=0)
+    sd = np.std(X_sub, axis=0)
+    sd = np.where(sd > 1e-8, sd, 1.0)
+    Xs = (X_sub - mu[None, :]) / sd[None, :]
+    cmi_sub = cmi[cand_ids]
+    thr_sub = thr[cand_ids]
+    all_idx = list(range(len(cand_ids)))
+
+    use_tuning = val_mode_used in ("holdout", "loo")
+    gamma_grid = (0.35, 0.70, 1.0) if use_tuning else (0.70,)
+    l2_grid = sorted({max(float(l2_reg), 0.05), 0.05, 0.2, 0.5, 1.5, 5.0, 15.0}) if use_tuning else [max(float(l2_reg), 0.1)]
+    best_bits = math.inf
+    best_pack = None
+    for gamma in gamma_grid:
+        pi_sub = _sigmoid((cmi_sub - gamma * thr_sub) / temp)
+        scale_sub = np.sqrt(np.maximum(pi_sub, 1e-4))
+        X_eb = Xs * scale_sub[None, :]
+        for l2_c in l2_grid:
+            if val_mode_used == "loo":
+                vb = _loo_bits_gaussian_ridge(X_eb, y_tr, all_idx, l2_c)
+                w_eb = b_eb = None
+            else:
+                w_eb, b_eb = _solve_gaussian_ridge(X_eb, y_tr, all_idx, l2_reg=l2_c)
+                if val_mode_used == "holdout" and F_va is not None and y_va is not None:
+                    w_raw = w_eb * (scale_sub / sd)
+                    b_raw = b_eb - float(np.dot(mu, w_raw))
+                    vb = _nll_bits_gaussian(np.asarray(F_va, dtype=np.float64)[:, cand_ids] @ w_raw + b_raw, np.asarray(y_va, dtype=np.float64))
+                else:
+                    vb = _nll_bits_gaussian(X_eb @ w_eb + b_eb, y_tr)
+            if vb < best_bits:
+                best_bits = vb
+                best_pack = (gamma, l2_c, scale_sub, X_eb, w_eb, b_eb)
+
+    best_gamma, best_l2, best_scale, best_X_eb, best_w_eb, best_b_eb = best_pack
+    if best_w_eb is None:
+        best_w_eb, best_b_eb = _solve_gaussian_ridge(best_X_eb, y_tr, all_idx, l2_reg=best_l2)
+    w_out = best_w_eb * (best_scale / sd)
+    b_out = float(best_b_eb) - float(np.dot(mu, w_out))
+    pi_full = _sigmoid((cmi - best_gamma * thr) / temp)
+    top_id = int(cand_ids[int(np.argmax(cmi_sub))])
+    return dict(
+        active_ids=cand_ids,
+        weights=w_out,
+        bias=float(b_out),
+        n_layers=1,
+        n_hypersphere_zeroed=0,
+        stop_reason="soft_floor_eb_fit",
+        val_mode_used=val_mode_used,
+        soft_probs=pi_full,
+        selected_l2_reg=best_l2,
+        selected_center_frac=best_gamma,
+        history=[dict(
+            layer=1,
+            n_active=len(cand_ids),
+            n_pruned=0,
+            floor_bits=round(float(scr["floor_bits"]), 3),
+            round_tax_bits=0.0,
+            top_cmi_bits=round(float(cmi[top_id]), 3),
+            val_bits=round(best_bits, 2) if math.isfinite(best_bits) else None,
+        )],
+    )
 
 
 def layer_cake_fit_binary(
@@ -427,24 +797,47 @@ def layer_cake_fit_binary(
     n_null: int = 39,
     alpha: float = 0.05,
     use_kraft_round_tax: bool = True,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
     null_mode: str = "model_score",
+    val_mode: str = "auto",
+    soft_floor: bool = False,
+    soft_floor_temp: float = 2.0,
+    soft_floor_min_prob: float = 0.0,
     hypersphere_compress: bool = True,
     seed: int = 0,
 ) -> Dict[str, object]:
-    """Fits a clean Layer-Cake CMI model for binary classification/detection with:
-    - Calibrated conditional score null (``null_mode='model_score'`` by default, avoiding
-      small-``n_pos`` Rademacher leverage self-censorship) + telescoping Kraft round tax
-      ``log2(layer * (layer + 1))`` conserving multi-round FWER (``sum_l 1/(l*(l+1)) = 1``),
-    - Explicit additive threshold ``floor_bits + round_tax_bits + rule_bits`` (or ``'max'``),
-    - Joint Back-Solve + explaining-away pruning, and
-    - Strict validation stopping: rejects any layer that fails to improve held-out NLL by
-      ``min_val_gain_bits`` (``val_tol_bits`` is accepted as a backwards-compatible alias).
+    """Fits a clean Layer-Cake CMI model for binary classification/detection.
+
+    Recommended settings by regime:
+    - **High-N strict FWER discovery (N >= 300):** ``alpha=0.05``, ``threshold_mode='max'``
+      (or ``'additive'`` for strict two-part MDL), ``use_kraft_round_tax=True`` (``0.0`` bits
+      at Layer 1, ``log2(l*(l-1))`` for ``l >= 2``), ``soft_floor=False``, held-out ``F_va``.
+    - **Small-N / distribution-shifted prediction (N < 150):** omit ``F_va`` and keep
+      ``val_mode='auto'`` (triggers analytical Newton-LOO validation automatically with zero
+      sample starvation), ``threshold_mode='max'``, and optionally ``soft_floor=True``
+      (Empirical-Bayes ``sigmoid((cmi - threshold) / temp)`` shrinkage eliminating hard 0/1
+      feature churn across folds).
+
+    Parameters
+    ----------
+    val_mode : {'auto', 'loo', 'kfold', 'none'}, default 'auto'
+        - ``'auto'``: uses ``F_va/y_va`` if supplied; otherwise automatically uses 1-step Newton
+          approximate LOO when ``N_tr < 150`` (avoiding small-N hold-out starvation) and skips
+          internal validation when ``N_tr >= 150``.
+        - ``'loo'``: always gate layers with analytical Newton-LOO when ``F_va`` is None.
+        - ``'kfold'``: stratified 5-fold CV NLL gate when ``F_va`` is None.
+        - ``'none'``: disable internal validation gate when ``F_va`` is None.
+    soft_floor : bool, default False
+        If True, replaces the hard 0/1 CMI cutoff with Empirical-Bayes smooth shrinkage
+        ``pi_m = sigmoid((cmi_bits_m - threshold_m) / soft_floor_temp)`` to prevent fold-to-fold
+        feature churn in small-N or distribution-shifted prediction benchmarks.
     """
     if val_tol_bits is not None:
         min_val_gain_bits = float(val_tol_bits)
     if min_val_gain_bits < 0.0:
         raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
+    if val_mode not in ("auto", "loo", "kfold", "none"):
+        raise ValueError(f"Unknown val_mode={val_mode!r}; expected 'auto', 'loo', 'kfold', or 'none'.")
 
     F_tr = np.asarray(F_tr, dtype=np.float64)
     y_tr = np.asarray(y_tr, dtype=np.float64)
@@ -452,21 +845,37 @@ def layer_cake_fit_binary(
     p0 = float(np.clip(np.mean(y_tr), 1e-6, 1.0 - 1e-6))
     b0 = math.log(p0 / (1.0 - p0))
 
+    if F_va is not None and y_va is not None:
+        val_mode_used = "holdout"
+    elif val_mode == "auto":
+        val_mode_used = "loo" if N_tr < 150 else "none"
+    else:
+        val_mode_used = val_mode
+
+    if soft_floor:
+        return _fit_soft_floor_binary(
+            F_tr, y_tr, F_va, y_va, rule_bits, l2_reg, n_null, alpha,
+            threshold_mode, null_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
+        )
+
     active_ids: List[int] = []
     w = np.zeros(0, dtype=np.float64)
     b = b0
     lg_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = (
-        _nll_bits_binary(np.full(len(y_va), b0), y_va)
-        if (F_va is not None and y_va is not None)
-        else math.inf
-    )
+    if val_mode_used == "holdout":
+        best_va_bits = _nll_bits_binary(np.full(len(y_va), b0), y_va)
+    elif val_mode_used == "loo":
+        best_va_bits = _loo_bits_binary_logistic(F_tr, y_tr, [], w, b0, l2_reg)
+    elif val_mode_used == "kfold":
+        best_va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, [], l2_reg, seed=seed)
+    else:
+        best_va_bits = math.inf
 
     history = []
     stop_reason = "max_layers_reached"
 
     for layer in range(1, max_layers + 1):
-        round_tax = math.log2(layer * (layer + 1)) if use_kraft_round_tax else 0.0
+        round_tax = _kraft_round_tax(layer, use_kraft_round_tax)
         scr = cmi_screen_binary(
             lg_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
             n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
@@ -513,10 +922,15 @@ def layer_cake_fit_binary(
                 cand_w, cand_b = _solve_binary_logistic(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
 
         va_bits = math.inf
-        if F_va is not None and y_va is not None:
-            lg_va_c = F_va[:, cand_ids] @ cand_w + cand_b
-            va_bits = _nll_bits_binary(lg_va_c, y_va)
-            # Strict improvement gate (fixed inverted sign!):
+        if val_mode_used != "none":
+            if val_mode_used == "holdout":
+                lg_va_c = F_va[:, cand_ids] @ cand_w + cand_b
+                va_bits = _nll_bits_binary(lg_va_c, y_va)
+            elif val_mode_used == "loo":
+                va_bits = _loo_bits_binary_logistic(F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg)
+            else:
+                va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, cand_ids, l2_reg, seed=seed + layer)
+            # Strict improvement gate:
             # at min_val_gain_bits == 0.0, require strict improvement (va_bits < best_va_bits);
             # at min_val_gain_bits > 0.0, require va_bits <= best_va_bits - min_val_gain_bits.
             no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
@@ -540,7 +954,7 @@ def layer_cake_fit_binary(
     n_hs_zeroed = 0
     if hypersphere_compress and joint_solve and len(active_ids) >= 2:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
-            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
         )
 
     return dict(
@@ -549,6 +963,7 @@ def layer_cake_fit_binary(
         bias=float(b),
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
+        val_mode_used=val_mode_used,
         stop_reason=stop_reason,
         history=history,
     )
@@ -624,7 +1039,7 @@ def layer_cake_fit_multiclass(
     n_null: int = 39,
     alpha: float = 0.05,
     use_kraft_round_tax: bool = True,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
     null_mode: str = "model_score",
     seed: int = 0,
 ) -> Dict[str, object]:
@@ -661,7 +1076,7 @@ def layer_cake_fit_multiclass(
     stop_reason = "max_layers_reached"
 
     for layer in range(1, max_layers + 1):
-        round_tax = math.log2(layer * (layer + 1)) if use_kraft_round_tax else 0.0
+        round_tax = _kraft_round_tax(layer, use_kraft_round_tax)
         scr = cmi_screen_multiclass(
             lg_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
             n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
@@ -755,7 +1170,7 @@ def cmi_screen_gaussian(
     n_null: int = 39,
     alpha: float = 0.05,
     round_tax_bits: float = 0.0,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
     seed: int = 0,
 ) -> Dict[str, object]:
     """Exact Gaussian CMI (bits) + exact residual-permutation conformal floor for regression.
@@ -856,8 +1271,13 @@ def _solve_gaussian_ridge(
     y_mu = float(np.mean(y_tr))
     Xc = X - x_mu
     yc = y_tr - y_mu
-    A = (Xc.T @ Xc) / float(N) + float(l2_reg) * np.eye(K, dtype=np.float64)
-    w = np.linalg.solve(A, (Xc.T @ yc) / float(N))
+    lam = float(N) * float(l2_reg)
+    if K > N and lam > 1e-12:
+        G = (Xc @ Xc.T) + lam * np.eye(N, dtype=np.float64)
+        w = Xc.T @ np.linalg.solve(G, yc)
+    else:
+        A = (Xc.T @ Xc) + lam * np.eye(K, dtype=np.float64)
+        w = np.linalg.solve(A, Xc.T @ yc)
     b = y_mu - float(np.dot(x_mu, w))
     return w, float(b)
 
@@ -876,30 +1296,79 @@ def layer_cake_fit_gaussian(
     l2_reg: float = 0.02,
     min_val_gain_bits: float = 0.0,
     use_kraft_round_tax: bool = True,
-    threshold_mode: str = "additive",
+    threshold_mode: str = "max",
+    val_mode: str = "auto",
+    soft_floor: bool = False,
+    soft_floor_temp: float = 2.0,
+    soft_floor_min_prob: float = 0.0,
     n_null: int = 39,
     alpha: float = 0.05,
     hypersphere_compress: bool = True,
     seed: int = 0,
 ) -> Dict[str, object]:
-    """Clean Layer-Cake CMI peeling for continuous Gaussian regression with exact residual-permutation
-    conformal floor, telescoping Kraft round tax, Joint Ridge Back-Solve, and explaining-away pruning."""
+    """Clean Layer-Cake CMI peeling for continuous Gaussian regression.
+
+    Recommended settings by regime:
+    - **High-N strict FWER discovery (N >= 300):** ``alpha=0.05``, ``threshold_mode='max'``
+      (or ``'additive'`` for strict two-part MDL), ``use_kraft_round_tax=True`` (``0.0`` bits
+      at Layer 1, ``log2(l*(l-1))`` for ``l >= 2``), ``soft_floor=False``, held-out ``F_va``.
+    - **Small-N / distribution-shifted prediction (N < 150):** omit ``F_va`` and keep
+      ``val_mode='auto'`` (automatically activates exact analytical hat-matrix PRESS LOO
+      validation using 100% of ``N`` for CMI screening!), ``threshold_mode='max'``, and
+      optionally ``soft_floor=True`` (Empirical-Bayes ``sigmoid((cmi - threshold) / temp)``
+      shrinkage preventing hard 0/1 feature churn across shifted folds).
+
+    Parameters
+    ----------
+    val_mode : {'auto', 'loo', 'none'}, default 'auto'
+        - ``'auto'``: uses ``F_va/y_va`` if supplied; otherwise automatically uses exact
+          analytical hat-matrix PRESS LOO when ``N_tr < 150`` and skips internal validation
+          when ``N_tr >= 150``.
+        - ``'loo'``: always gate layers with exact analytical PRESS LOO when ``F_va`` is None.
+        - ``'none'``: disable internal validation gate when ``F_va`` is None.
+    soft_floor : bool, default False
+        If True, replaces the hard 0/1 CMI selection cliff with Empirical-Bayes smooth shrinkage
+        ``pi_m = sigmoid((cmi_bits_m - threshold_m) / soft_floor_temp)`` tuned via LOO/Val.
+    """
+    if min_val_gain_bits < 0.0:
+        raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
+    if val_mode not in ("auto", "loo", "none"):
+        raise ValueError(f"Unknown val_mode={val_mode!r}; expected 'auto', 'loo', or 'none'.")
+
     F_tr = np.asarray(F_tr, dtype=np.float64)
     y_tr = np.asarray(y_tr, dtype=np.float64)
     N_tr, M = F_tr.shape
     b0 = float(np.mean(y_tr))
 
+    if F_va is not None and y_va is not None:
+        val_mode_used = "holdout"
+    elif val_mode == "auto":
+        val_mode_used = "loo" if N_tr < 150 else "none"
+    else:
+        val_mode_used = val_mode
+
+    if soft_floor:
+        return _fit_soft_floor_gaussian(
+            F_tr, y_tr, F_va, y_va, rule_bits, l2_reg, n_null, alpha,
+            threshold_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
+        )
+
     active_ids: List[int] = []
     w = np.zeros(0, dtype=np.float64)
     b = b0
     pred_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = _nll_bits_gaussian(np.full(len(y_va), b0), np.asarray(y_va, dtype=np.float64)) if F_va is not None else math.inf
+    if val_mode_used == "holdout":
+        best_va_bits = _nll_bits_gaussian(np.full(len(y_va), b0), np.asarray(y_va, dtype=np.float64))
+    elif val_mode_used == "loo":
+        best_va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, [], l2_reg)
+    else:
+        best_va_bits = math.inf
 
     history = []
     stop_reason = "max_layers_reached"
 
     for layer in range(1, max_layers + 1):
-        round_tax = math.log2(float(layer * (layer + 1))) if use_kraft_round_tax else 0.0
+        round_tax = _kraft_round_tax(layer, use_kraft_round_tax)
         scr = cmi_screen_gaussian(
             pred_tr, F_tr, y_tr, set(active_ids), rule_bits=rule_bits,
             n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
@@ -948,9 +1417,12 @@ def layer_cake_fit_gaussian(
                 cand_w, cand_b = _solve_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
 
         va_bits = math.inf
-        if F_va is not None and y_va is not None:
-            pred_va_c = np.asarray(F_va, dtype=np.float64)[:, cand_ids] @ cand_w + cand_b
-            va_bits = _nll_bits_gaussian(pred_va_c, np.asarray(y_va, dtype=np.float64))
+        if val_mode_used != "none":
+            if val_mode_used == "holdout":
+                pred_va_c = np.asarray(F_va, dtype=np.float64)[:, cand_ids] @ cand_w + cand_b
+                va_bits = _nll_bits_gaussian(pred_va_c, np.asarray(y_va, dtype=np.float64))
+            else:
+                va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg)
             no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
             if no_gain:
                 stop_reason = f"val_sampling_floor_at_layer_{layer}"
@@ -972,7 +1444,7 @@ def layer_cake_fit_gaussian(
     n_hs_zeroed = 0
     if hypersphere_compress and joint_solve and len(active_ids) >= 2:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_gaussian(
-            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
         )
 
     return dict(
@@ -981,6 +1453,7 @@ def layer_cake_fit_gaussian(
         bias=float(b),
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
+        val_mode_used=val_mode_used,
         stop_reason=stop_reason,
         history=history,
     )

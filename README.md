@@ -104,12 +104,13 @@ Around this core:
 - **Layer-Cake CMI peeling & Crystal/Fluid MDL gate** (`cmi_screen_binary`, `cmi_screen_multiclass`,
   `cmi_screen_gaussian`, `layer_cake_fit_binary`, `layer_cake_fit_multiclass`,
   `layer_cake_fit_gaussian`, `crystal_fluid_mdl_gate`): iterative conditional mutual information
-  peeling calibrated by exact conditional score/permutation floors (`n_null=39`), telescoping
-  Kraft round tax $\log_2(\ell(\ell+1))$ for multi-layer FWER conservation, explicit additive
-  noise + rule bit thresholds (`threshold_mode="additive"|"max"`), Joint Back-Solve with
-  explaining-away pruning, strict held-out validation stopping (`min_val_gain_bits`), and a 1-bit
-  Val-MDL switch between compact interpretable Crystal models and Crystal+Fluid blends across
-  binary, multiclass, and continuous Gaussian targets.
+  peeling calibrated by exact conditional score/permutation floors (`n_null=39`), Layer-1-free
+  telescoping Kraft round tax (`0.0` bits at Layer 1, $\log_2(\ell(\ell-1))$ for $\ell \ge 2$),
+  non-double-counting `threshold_mode="max"` default (`"additive"` optional for strict two-part
+  MDL), automatic small-$N$ analytical Leave-One-Out (hat-matrix PRESS / Newton-LOO) validation
+  when `F_va=None` and `N < 150`, optional Empirical-Bayes `soft_floor=True` shrinkage for
+  distribution-shifted regimes, Joint Back-Solve with explaining-away pruning, and a 1-bit
+  Val-MDL switch between compact interpretable Crystal models and Crystal+Fluid blends.
 - **Unified Hierarchical PWM Abstractor** (`fit_hierarchical_pwm`, `predict_hierarchical_pwm`,
   `transform_hierarchical_pwm`, `huddinge_local_maxima_1d`, `grow_monomer_pwm`, `score_monomer_pwm`,
   `grow_bipartite_pwm`, `score_bipartite_pwm`): end-to-end multi-level 1D sequence engine combining
@@ -234,6 +235,15 @@ pwms = ag.graph_pwms(details[3], label_list=labels)   # probabilistic Graph-PWMs
 
 Grid version: `ag.kmer_nd.count_patches(arrays, shape, mask=...)` and
 `ag.kmer_nd.local_maxima(counts, shape, mask=...)`.
+
+### Layer-Cake Usage & Parameter Guide (`autoseed_graph.layer_cake`)
+
+| Regime | Recommended settings | Why |
+|---|---|---|
+| **High-$N$ strict FWER discovery** ($N \ge 300$) | `alpha=0.05`, `threshold_mode="max"` (or `"additive"` for strict two-part MDL), `use_kraft_round_tax=True`, `soft_floor=False`, held-out `F_va` | Conserves global pure-null FWER ($\le \alpha$) with zero Layer-1 tax (`0.0` bits at $\ell=1$, $\log_2(\ell(\ell-1))$ for $\ell \ge 2$) and recovers sparse interpretable rules without double-counting $M$-way multiplicity. |
+| **Small-$N$ / distribution-shifted prediction** ($N < 150$, e.g. LOSO folds $N_{\text{tr}} \approx 35\text{–}60$) | Pass `F_va=None` with `val_mode="auto"` (auto-enables exact analytical hat-matrix PRESS LOO / Newton-LOO), `threshold_mode="max"`, and **`soft_floor=True`** (`soft_floor_temp=2.0`, optionally `alpha=0.10..0.20`) | Avoids starving `cmi_bits = N * I` by carving out a tiny validation split; `soft_floor=True` replaces the hard 0/1 CMI cliff with smooth Empirical-Bayes prior-variance weights $\pi_m = \sigma((\text{cmi}_m - \gamma\cdot\text{threshold}_m)/T)$ (effective L2 penalty $\lambda / \pi_m$) tuned via analytical Woodbury LOO, eliminating fold-to-fold feature churn under distribution shift. |
+| **Rare-class multiclass** ($n_{\text{pos}} < 20$ per class) | `layer_cake_fit_multiclass` (pooled Fisher Moore-Penrose) or `null_mode="model_score"` (default) | Prevents Rademacher rare-positive residual leverage $(1-p_0)^2 \gg p_0(1-p_0)$ from self-censoring true rare-class signals. |
+| **`threshold_mode="max"` vs. `"additive"`** | Default `"max"` = $\max(\text{floor} + \text{round\_tax},\; \text{rule\_bits})$; use `"additive"` = $(\text{floor} + \text{round\_tax}) + \text{rule\_bits}$ only when you explicitly want signal to pay description bits *on top of* the $M$-wide permutation floor. | The permutation floor already scales as $\sim \log_2 M$; adding `rule_bits` on top double-counts multiplicity in small-$N$ regimes. |
 
 ## Gene regulatory network examples (`examples/`)
 

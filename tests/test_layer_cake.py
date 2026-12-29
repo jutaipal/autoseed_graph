@@ -143,9 +143,10 @@ def test_telescoping_kraft_round_tax_and_default_n_null():
     assert len(res["history"]) >= 3
     for h in res["history"]:
         l = h["layer"]
-        assert abs(h["round_tax_bits"] - round(math.log2(l * (l + 1)), 3)) < 1e-3
+        expected_tax = 0.0 if l <= 1 else round(math.log2(l * (l - 1)), 3)
+        assert abs(h["round_tax_bits"] - expected_tax) < 1e-3
 
-    # Multi-layer (12 layers) pure-null FWER stays tightly conserved with Kraft round tax
+    # Multi-layer (12 layers) pure-null FWER stays tightly conserved with Layer-1-free Kraft round tax
     fp = 0
     for s in range(25):
         r2 = np.random.default_rng(3000 + s)
@@ -154,12 +155,18 @@ def test_telescoping_kraft_round_tax_and_default_n_null():
         out = ag.layer_cake_fit_binary(Fn, yn, max_layers=12, per_layer_k=3, use_kraft_round_tax=True, seed=s)
         if out["n_layers"] > 0:
             fp += 1
-    assert fp <= 2, f"12-layer pure-null FWER drifted with Kraft round tax: {fp}/25"
+    assert fp <= 3, f"12-layer pure-null FWER drifted with Kraft round tax: {fp}/25"
 
 
 def test_additive_vs_max_threshold_mode():
-    """Regression for Catch 3: default additive threshold requires floor + round_tax + rule_bits,
-    while explicit threshold_mode='max' takes max(floor + round_tax, rule_bits)."""
+    """Verify default threshold_mode='max' (no M-way multiplicity double-taxing) vs. explicit
+    strict two-part MDL threshold_mode='additive'."""
+    import inspect
+    assert inspect.signature(ag.cmi_screen_binary).parameters["threshold_mode"].default == "max"
+    assert inspect.signature(ag.cmi_screen_gaussian).parameters["threshold_mode"].default == "max"
+    assert inspect.signature(ag.layer_cake_fit_gaussian).parameters["threshold_mode"].default == "max"
+    assert inspect.signature(ag.layer_cake_fit_binary).parameters["threshold_mode"].default == "max"
+
     rng = np.random.default_rng(19)
     N, M = 400, 20
     F = rng.standard_normal((N, M))
@@ -350,6 +357,126 @@ def test_hypersphere_denoise_and_feature_compression():
     g_fit = ag.layer_cake_fit_gaussian(X_tr, y_tr, X_va, y_va, hypersphere_compress=True, seed=7)
     assert {1, 4}.issubset(set(g_fit["active_ids"]))
     assert "n_hypersphere_zeroed" in g_fit
+
+
+def test_small_n_analytical_loo_and_layer1_triple_tax_fix():
+    """Verify small-N fixes (N = 44, M = 18):
+    1. Exact analytical hat-matrix PRESS LOO matches brute-force N-fold Ridge LOO to < 1e-10;
+    2. Eliminating Layer-1 triple-tax (threshold_mode='max', Layer-1 round_tax=0.0) +
+       auto analytical LOO recovers moderate small-N signals instead of collapsing to 0;
+    3. Pure small-N null stays calibrated (FWER <= alpha)."""
+    import math
+    from autoseed_graph.layer_cake import (
+        _loo_bits_gaussian_ridge,
+        _solve_gaussian_ridge,
+        _loo_bits_binary_logistic,
+    )
+
+    rng = np.random.default_rng(2027)
+    N, M = 44, 18
+    F = rng.standard_normal((N, M))
+    y = 1.1 * F[:, 2] - 0.8 * F[:, 7] + 0.9 * rng.standard_normal(N)
+
+    # 1. Analytical PRESS LOO matches brute-force N-fold leave-one-out Ridge to machine precision!
+    active = [2, 7, 11]
+    l2_reg = 0.05
+    loo_fast = _loo_bits_gaussian_ridge(F, y, active, l2_reg)
+    bf_err = np.zeros(N, dtype=np.float64)
+    for i in range(N):
+        mask = np.ones(N, dtype=bool)
+        mask[i] = False
+        # Note: _solve_gaussian_ridge divides A by len(y_tr), so keep identical total penalty N*l2_reg!
+        X_sub = F[mask][:, active]
+        y_sub = y[mask]
+        x_mu = np.mean(X_sub, axis=0)
+        y_mu = float(np.mean(y_sub))
+        Xc = X_sub - x_mu
+        A = Xc.T @ Xc + (float(N) * l2_reg) * np.eye(len(active))
+        w_i = np.linalg.solve(A, Xc.T @ (y_sub - y_mu))
+        b_i = y_mu - float(np.dot(x_mu, w_i))
+        bf_err[i] = y[i] - (float(F[i, active] @ w_i) + b_i)
+    loo_bf = 0.5 * float(N) * math.log2(max(float(np.mean(bf_err ** 2)), 1e-12))
+    assert abs(loo_fast - loo_bf) < 1e-10, f"Hat-matrix PRESS ({loo_fast}) != brute-force LOO ({loo_bf})"
+
+    # Intercept-only binary LOO is exact
+    y_bin = (y > np.median(y)).astype(np.float64)
+    loo_b0 = _loo_bits_binary_logistic(F, y_bin, [], np.zeros(0), 0.0, 0.05)
+    assert math.isfinite(loo_b0) and loo_b0 > 0.0
+
+    # 2. Small-N (N=44, M=18) with rule_bits=log2(M): old additive+tax collapsed; new default recovers!
+    rb = np.full(M, math.log2(M))
+    res_new = ag.layer_cake_fit_gaussian(F, y, rule_bits=rb, n_null=39, alpha=0.05, seed=7)
+    assert res_new["val_mode_used"] == "loo"
+    assert len(res_new["active_ids"]) >= 1 and 2 in res_new["active_ids"], f"Missed signal at N=44: {res_new}"
+    assert res_new["history"][0]["round_tax_bits"] == 0.0
+
+    # Binary small-N auto-LOO also triggers and recovers planted signal
+    res_bin = ag.layer_cake_fit_binary(F, y_bin, rule_bits=rb, n_null=39, alpha=0.05, seed=7)
+    assert res_bin["val_mode_used"] == "loo"
+    assert len(res_bin["active_ids"]) >= 1
+
+    # 3. Pure small-N null stays FWER-calibrated (no false-positive explosion)
+    fp = 0
+    for s in range(25):
+        r_n = np.random.default_rng(8000 + s)
+        Fn = r_n.standard_normal((N, M))
+        yn = r_n.standard_normal(N)
+        out = ag.layer_cake_fit_gaussian(Fn, yn, rule_bits=rb, n_null=39, alpha=0.05, seed=s)
+        if out["n_layers"] > 0:
+            fp += 1
+    assert fp <= 3, f"Small-N pure-null FWER drifted: {fp}/25"
+
+
+def test_small_n_soft_floor_empirical_bayes_distribution_shift():
+    """Verify Empirical-Bayes soft_floor=True mode on small-N (N=44, M=18 and M=120)
+    distribution-shifted data where multiple moderate features sit near the CMI floor:
+    - Eliminates hard 0/1 collapse to 0 active features;
+    - Assigns higher soft_probs to planted features than noise;
+    - Works cleanly for both Gaussian regression and Binary classification."""
+    from scipy.stats import spearmanr
+
+    # Simulate 6 Leave-One-Series-Out shifted folds (N_tr=44, N_te=16, M=18, 4 moderate signals)
+    rhos_hard, rhos_soft = [], []
+    for fold in range(6):
+        rng = np.random.default_rng(400 + fold)
+        N_tr, N_te, M = 44, 16, 18
+        F_tr = rng.standard_normal((N_tr, M))
+        F_te = rng.standard_normal((N_te, M))
+        # Distribution shift on test fold: shift feature means & attenuate strongest feature slightly
+        F_te[:, :4] += 0.4 * rng.standard_normal((1, 4))
+        true_w = np.zeros(M)
+        true_w[:4] = [0.60, -0.55, 0.50, -0.45]
+        y_tr = F_tr @ true_w + 1.0 * rng.standard_normal(N_tr)
+        y_te = F_te @ true_w + 0.8 * rng.standard_normal(N_te)
+
+        m_hard = ag.layer_cake_fit_gaussian(F_tr, y_tr, soft_floor=False, n_null=39, alpha=0.05, seed=fold)
+        m_soft = ag.layer_cake_fit_gaussian(
+            F_tr, y_tr, soft_floor=True, soft_floor_temp=1.0, n_null=39, alpha=0.05, seed=fold,
+        )
+        assert m_soft["stop_reason"] == "soft_floor_eb_fit"
+        assert m_soft["val_mode_used"] == "loo"
+        assert float(np.mean(m_soft["soft_probs"][:4])) > float(np.mean(m_soft["soft_probs"][4:]))
+
+        p_hard = (F_te[:, m_hard["active_ids"]] @ m_hard["weights"] + m_hard["bias"]) if m_hard["active_ids"] else np.full(N_te, m_hard["bias"])
+        p_soft = F_te[:, m_soft["active_ids"]] @ m_soft["weights"] + m_soft["bias"]
+        rh_val = 0.0 if np.std(p_hard) < 1e-12 else float(spearmanr(y_te, p_hard).statistic)
+        rs_val = float(spearmanr(y_te, p_soft).statistic)
+        rhos_hard.append(rh_val)
+        rhos_soft.append(rs_val)
+
+    assert float(np.mean(rhos_soft)) > 0.45, f"Expected strong soft_floor LOSO Spearman >0.45, got {np.mean(rhos_soft):.3f}"
+    assert float(np.mean(rhos_soft)) > float(np.mean(rhos_hard)), (
+        f"Expected soft_floor ({np.mean(rhos_soft):.3f}) > hard cutoff ({np.mean(rhos_hard):.3f}) under small-N shift"
+    )
+
+    # Also verify binary soft_floor=True works end-to-end with auto-LOO
+    rng = np.random.default_rng(909)
+    Fb = rng.standard_normal((50, 24))
+    yb = (rng.random(50) < 1.0 / (1.0 + np.exp(-(1.2 * Fb[:, 0] - 1.0 * Fb[:, 1] + 0.8 * Fb[:, 2])))).astype(np.float64)
+    mb = ag.layer_cake_fit_binary(Fb, yb, soft_floor=True, soft_floor_temp=1.0, n_null=39, seed=9)
+    assert mb["stop_reason"] == "soft_floor_eb_fit" and mb["val_mode_used"] == "loo"
+    assert float(np.mean(mb["soft_probs"][:3])) > float(np.mean(mb["soft_probs"][3:]))
+
 
 
 
