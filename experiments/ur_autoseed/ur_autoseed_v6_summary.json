@@ -1,0 +1,367 @@
+{
+  "runtime_sec": 676.7,
+  "device": "cuda",
+  "frontend": {
+    "dim": 29,
+    "rot90_node_cosine_invariance": 1.0,
+    "V_prototypes": 12
+  },
+  "three_way_null_diagnostic": {
+    "k=2": {
+      "leaky_frozen_edge": {
+        "raw_sig": 12,
+        "homotypic": 7,
+        "het_gapped_sig": 5
+      },
+      "purely_radial": {
+        "raw_sig": 6,
+        "homotypic": 3,
+        "het_gapped_sig": 3
+      },
+      "fiber_permutation_SE2": {
+        "raw_sig": 14,
+        "homotypic": 10,
+        "het_gapped_sig": 4,
+        "null_mode": "permute_fibers"
+      }
+    },
+    "k=3": {
+      "leaky_frozen_edge": {
+        "raw_sig": 7,
+        "homotypic": 2,
+        "het_gapped_sig": 5
+      },
+      "purely_radial": {
+        "raw_sig": 12,
+        "homotypic": 2,
+        "het_gapped_sig": 10
+      },
+      "fiber_permutation_SE2": {
+        "raw_sig": 5,
+        "homotypic": 2,
+        "het_gapped_sig": 3,
+        "null_mode": "permute_fibers"
+      }
+    }
+  },
+  "models": {
+    "V6_M1_Frozen_FiberAutoseed_k2k3": {
+      "n_readout_params": 68,
+      "val": {
+        "auc": 0.7496,
+        "acc": 0.7,
+        "nll": 0.5569,
+        "cat85": 0.0067
+      },
+      "test_clean": {
+        "auc": 0.5666,
+        "acc": 0.6783,
+        "nll": 0.6466,
+        "cat85": 0.0217,
+        "sphynx_recall": 0.23,
+        "sphynx_cat85": 0.07
+      },
+      "test_rot90": {
+        "auc": 0.5664,
+        "acc": 0.6783,
+        "nll": 0.6467,
+        "cat85": 0.0217
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_R1_Frozen_RandomFiber_k2k3": {
+      "n_readout_params": 68,
+      "val": {
+        "auc": 0.7771,
+        "acc": 0.715,
+        "nll": 0.5388,
+        "cat85": 0.01
+      },
+      "test_clean": {
+        "auc": 0.5701,
+        "acc": 0.6733,
+        "nll": 0.6469,
+        "cat85": 0.025,
+        "sphynx_recall": 0.2,
+        "sphynx_cat85": 0.08
+      },
+      "test_rot90": {
+        "auc": 0.5701,
+        "acc": 0.6733,
+        "nll": 0.6469,
+        "cat85": 0.025
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_M2_Frozen_LayerCake_CMI": {
+      "n_layers": 2,
+      "stop_reason": "val_mdl_floor_at_layer_2",
+      "n_readout_params": 13,
+      "selected_families": {
+        "k1_peaks": 1,
+        "k2_fiber": 5,
+        "k3_fiber": 6
+      },
+      "val": {
+        "auc": 0.7957,
+        "acc": 0.7117,
+        "nll": 0.5375,
+        "cat85": 0.0
+      },
+      "test_clean": {
+        "auc": 0.6045,
+        "acc": 0.6717,
+        "nll": 0.6233,
+        "cat85": 0.0083,
+        "sphynx_recall": 0.17,
+        "sphynx_cat85": 0.02
+      },
+      "test_rot90": {
+        "auc": 0.6044,
+        "acc": 0.6717,
+        "nll": 0.6234,
+        "cat85": 0.0083
+      },
+      "rot90_logit_r": 1.0,
+      "layer_history": [
+        {
+          "layer": 1,
+          "n_added": 12,
+          "n_pruned": 0,
+          "n_active": 12,
+          "top_cmi_bits": 87.02,
+          "sampling_floor_bits": 9.03,
+          "val_auc": 0.7957,
+          "val_nll": 0.5375
+        },
+        {
+          "layer": 2,
+          "n_added": 4,
+          "n_pruned": 0,
+          "n_active": 16,
+          "top_cmi_bits": 31.04,
+          "sampling_floor_bits": 9.99,
+          "val_auc": 0.7501,
+          "val_nll": 0.5549
+        }
+      ]
+    },
+    "V6_M3_Interleaved_LayerCake_CMI": {
+      "n_layers": 1,
+      "stop_reason": "cmi_sampling_floor_at_layer_2",
+      "n_readout_params": 13,
+      "selected_families": {
+        "k1_peaks": 1,
+        "k2_fiber": 5,
+        "k3_fiber": 6
+      },
+      "val": {
+        "auc": 0.7791,
+        "acc": 0.7067,
+        "nll": 0.5412,
+        "cat85": 0.0417
+      },
+      "test_clean": {
+        "auc": 0.614,
+        "acc": 0.6517,
+        "nll": 0.6834,
+        "cat85": 0.0717,
+        "sphynx_recall": 0.29,
+        "sphynx_cat85": 0.24
+      },
+      "test_rot90": {
+        "auc": 0.614,
+        "acc": 0.6517,
+        "nll": 0.6834,
+        "cat85": 0.0717
+      },
+      "rot90_logit_r": 1.0,
+      "layer_history": [
+        {
+          "layer": 1,
+          "n_added": 12,
+          "n_pruned": 0,
+          "n_active": 12,
+          "top_cmi_bits": 87.02,
+          "sampling_floor_bits": 9.03,
+          "val_auc": 0.7791,
+          "val_nll": 0.5412
+        }
+      ]
+    },
+    "V6_R3_Interleaved_Random_Ctrl": {
+      "n_layers": 1,
+      "stop_reason": "cmi_sampling_floor_at_layer_2",
+      "n_readout_params": 12,
+      "selected_families": {
+        "k1_peaks": 0,
+        "k2_fiber": 6,
+        "k3_fiber": 5
+      },
+      "val": {
+        "auc": 0.735,
+        "acc": 0.7183,
+        "nll": 0.5708,
+        "cat85": 0.065
+      },
+      "test_clean": {
+        "auc": 0.5857,
+        "acc": 0.6383,
+        "nll": 0.7006,
+        "cat85": 0.065,
+        "sphynx_recall": 0.29,
+        "sphynx_cat85": 0.21
+      },
+      "test_rot90": {
+        "auc": 0.5857,
+        "acc": 0.6383,
+        "nll": 0.7006,
+        "cat85": 0.065
+      },
+      "rot90_logit_r": 1.0,
+      "layer_history": [
+        {
+          "layer": 1,
+          "n_added": 12,
+          "n_pruned": 1,
+          "n_active": 11,
+          "top_cmi_bits": 99.31,
+          "sampling_floor_bits": 9.29,
+          "val_auc": 0.735,
+          "val_nll": 0.5708
+        }
+      ]
+    },
+    "V6_M4_Fluid_Only_Interleaved": {
+      "best_C": 0.003,
+      "n_readout_params": 349,
+      "val": {
+        "auc": 0.7495,
+        "acc": 0.715,
+        "nll": 0.5462,
+        "cat85": 0.0267
+      },
+      "test_clean": {
+        "auc": 0.6385,
+        "acc": 0.6583,
+        "nll": 0.6251,
+        "cat85": 0.045,
+        "sphynx_recall": 0.25,
+        "sphynx_cat85": 0.15
+      },
+      "test_rot90": {
+        "auc": 0.6385,
+        "acc": 0.6583,
+        "nll": 0.6251,
+        "cat85": 0.045
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_M4_1Bit_CrystalPlusFluid": {
+      "best_C": 0.003,
+      "val_mdl_gain_bits": -32.49,
+      "fluid_switch_on": false,
+      "n_fluid_params": 349,
+      "val": {
+        "auc": 0.7791,
+        "acc": 0.7067,
+        "nll": 0.5412,
+        "cat85": 0.0417
+      },
+      "test_clean": {
+        "auc": 0.614,
+        "acc": 0.6517,
+        "nll": 0.6834,
+        "cat85": 0.0717,
+        "sphynx_recall": 0.29,
+        "sphynx_cat85": 0.24
+      },
+      "test_rot90": {
+        "auc": 0.614,
+        "acc": 0.6517,
+        "nll": 0.6834,
+        "cat85": 0.0717
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_M4f_Fluid_Only_Frozen": {
+      "best_C": 0.003,
+      "n_readout_params": 349,
+      "val": {
+        "auc": 0.7735,
+        "acc": 0.7233,
+        "nll": 0.5287,
+        "cat85": 0.0183
+      },
+      "test_clean": {
+        "auc": 0.6528,
+        "acc": 0.6833,
+        "nll": 0.61,
+        "cat85": 0.0317,
+        "sphynx_recall": 0.35,
+        "sphynx_cat85": 0.1
+      },
+      "test_rot90": {
+        "auc": 0.6528,
+        "acc": 0.6833,
+        "nll": 0.61,
+        "cat85": 0.0317
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_M4f_1Bit_FrozenCrysPlusFluid": {
+      "best_C": 0.003,
+      "val_mdl_gain_bits": 4.92,
+      "fluid_switch_on": true,
+      "n_fluid_params": 349,
+      "val": {
+        "auc": 0.7736,
+        "acc": 0.7183,
+        "nll": 0.5318,
+        "cat85": 0.0267
+      },
+      "test_clean": {
+        "auc": 0.6546,
+        "acc": 0.67,
+        "nll": 0.6232,
+        "cat85": 0.0417,
+        "sphynx_recall": 0.36,
+        "sphynx_cat85": 0.12
+      },
+      "test_rot90": {
+        "auc": 0.6546,
+        "acc": 0.67,
+        "nll": 0.6232,
+        "cat85": 0.0417
+      },
+      "rot90_logit_r": 1.0
+    },
+    "V6_R4_1Bit_RandomCrystalPlusFluid": {
+      "best_C": 0.003,
+      "val_mdl_gain_bits": -23.78,
+      "fluid_switch_on": false,
+      "n_fluid_params": 349,
+      "val": {
+        "auc": 0.735,
+        "acc": 0.7183,
+        "nll": 0.5708,
+        "cat85": 0.065
+      },
+      "test_clean": {
+        "auc": 0.5857,
+        "acc": 0.6383,
+        "nll": 0.7006,
+        "cat85": 0.065,
+        "sphynx_recall": 0.29,
+        "sphynx_cat85": 0.21
+      },
+      "test_rot90": {
+        "auc": 0.5857,
+        "acc": 0.6383,
+        "nll": 0.7006,
+        "cat85": 0.065
+      },
+      "rot90_logit_r": 1.0
+    }
+  }
+}
