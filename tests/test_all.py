@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FAST = ["check_fastmotifs.py", "check_nulls.py", "check_mni.py", "check_cnulls.py", "check_families.py", "check_localmax.py", "check_independent.py", "check_pwm_grow.py"]  # need the C core
 
 
-@pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py", "check_shoulders.py"] + FAST)
+@pytest.mark.parametrize("script", ["check_kmer_nd.py", "check_graph_motifs.py", "check_grow.py", "check_shoulders.py", "check_dyadic.py"] + FAST)
 def test_check_script(script, monkeypatch):
     if script in FAST and autoseed_graph.fastmotifs is None:
         pytest.skip("C core not built")
@@ -47,7 +47,9 @@ def test_public_api():
                  "permuted_labels", "fragment_arrays", "canonical", "screen_motifs",
                  "empirical_null_stats", "StreamingNullStats", "edit_neighbours",
                  "parallel_squares", "graph_pwm", "graph_pwms", "core_extensions",
-                 "graph_attachment_rates", "motif_families", "grow_pwm"):
+                 "graph_attachment_rates", "motif_families", "grow_pwm",
+                 "dyadic_shell_graph", "is_homotypic_local", "filter_homotypic",
+                 "soft_graph_pwm_scores", "screen_dyadic_motifs"):
         assert callable(getattr(autoseed_graph, name))
     assert autoseed_graph.__version__ == "0.1.7"
 

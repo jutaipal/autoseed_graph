@@ -39,3 +39,13 @@ Autoseed separation loses identifiability or optimality when:
 1. **No orthogonal flank / non-separable epistasis on a 1-edit shoulder:** A rare motif 1 edit from a dominant peak with no orthogonal flank (or strong multi-site epistasis) breaks the product-skirt square $b \cdot c / d$.
 2. **Exact affinity plateaus:** Degenerate equal-affinity motifs have no strict local maximum and require connected-component tie-breaking.
 3. **Dense continuous perceptual domains (e.g., natural images):** Objects undergoing continuous 3D pose, lighting, and texture warps do not decompose into sparse shift-invariant spikes above a phase-scrambled null; hard local-maximum pruning discards distributed signal there, so Autoseed features should act as compact, OOD-aware soft priors paired with richer joint models rather than standalone replacements.
+
+---
+
+## 5. Generalising to Continuous & Gapped Worlds (`autoseed_graph/dyadic.py`)
+
+Cross-domain experiments (1D music quartets and 2D images) identify three structural upgrades needed when applying `autoseed_graph` beyond contiguous discrete alphabets:
+
+1. **Isometric log-space dyadic shells:** Wiring multi-hop edges at dyadic radii ($r \in \{1, 2, 4, \dots\}$ in $\log_2$ distance or beat-time) exposes gapped/occluded constellations at $O(1)$ bits per shell while keeping fixed edges **purely geometric** (never placing node content onto fixed edges, which would freeze content inside `permuted_labels` nulls).
+2. **Homophily filtering:** On smooth spatial/temporal fields, `permuted_labels` is dominated by trivial 1-hop homotypic repeats ($c_0 = c_1$). Filtering local homotypic repeats (`filter_homotypic`) isolates heterotypic boundaries and long-range gapped constellations.
+3. **Additive soft Graph-PWM scoring:** Evaluating discovered sparse seeds via exact soft matrix-trace contractions (`soft_graph_pwm_scores`) removes exact-isomorphism cliffs under continuous warps without creating the competing-mask local minima of exclusive gapped tiling.
