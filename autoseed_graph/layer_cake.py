@@ -358,6 +358,7 @@ def _loo_bits_binary_logistic(
     w: np.ndarray,
     b: float,
     l2_reg: float,
+    unpenalized_prefix: int = 0,
 ) -> float:
     """Fast 1-step Newton / Pregibon (1981) approximate LOO NLL in bits for L2 logistic regression.
 
@@ -380,6 +381,8 @@ def _loo_bits_binary_logistic(
     X_aug = np.column_stack([np.ones(N, dtype=np.float64), X])
     reg = np.zeros(K + 1, dtype=np.float64)
     reg[1:] = float(N) * float(l2_reg)
+    if unpenalized_prefix > 0:
+        reg[1:1 + min(K, int(unpenalized_prefix))] = float(N) * min(float(l2_reg), 1e-4)
     H = (X_aug.T * v[None, :]) @ X_aug + np.diag(reg + 1e-6)
     try:
         Z = np.linalg.solve(H, X_aug.T)  # (K+1, N)
@@ -398,6 +401,7 @@ def _kfold_bits_binary_logistic(
     l2_reg: float,
     n_folds: int = 5,
     seed: int = 0,
+    unpenalized_prefix: int = 0,
 ) -> float:
     """Stratified K-fold cross-validated binary NLL in bits (exact out-of-fold evaluation)."""
     N = len(y_tr)
@@ -420,7 +424,10 @@ def _kfold_bits_binary_logistic(
             p0 = float(np.clip(np.mean(y_tr[tr_m]), 1e-6, 1.0 - 1e-6))
             oof_lg[va_m] = math.log(p0 / (1.0 - p0))
         else:
-            wk, bk = _solve_binary_logistic(F_tr[tr_m], y_tr[tr_m], active_ids, l2_reg=l2_reg)
+            wk, bk = _solve_binary_logistic(
+                F_tr[tr_m], y_tr[tr_m], active_ids, l2_reg=l2_reg,
+                unpenalized_prefix=unpenalized_prefix,
+            )
             oof_lg[va_m] = F_tr[va_m][:, active_ids] @ wk + bk
     return _nll_bits_binary(oof_lg, y_tr)
 
@@ -430,13 +437,14 @@ def _loo_bits_gaussian_ridge(
     y_tr: np.ndarray,
     active_ids: Sequence[int],
     l2_reg: float,
+    unpenalized_prefix: int = 0,
 ) -> float:
     """Exact analytical PRESS / Leave-One-Out Gaussian NLL in bits via hat-matrix diagonal.
 
     For Ridge regression with unpenalized intercept (``Xc = X - mean(X)``, ``1 ⊥ Xc``),
-    uses the exact primal identity ``h_ii = 1/N + x_{c,i}^T (Xc^T Xc + N*l2*I)^{-1} x_{c,i}``
-    when ``K <= N``, and the exact Woodbury dual identity ``G = Xc Xc^T + N*l2*I_N``,
-    ``h_ii = 1/N + 1 - N*l2*(G^{-1})_{ii}`` when ``K > N`` (sub-millisecond even at ``M=638, N=44``).
+    uses the exact primal identity ``h_ii = 1/N + x_{c,i}^T (Xc^T Xc + diag(N*reg))^{-1} x_{c,i}``
+    when ``K <= N``, and the exact Woodbury dual identity when ``K > N``.
+    Protected ``unpenalized_prefix`` columns receive a near-zero ``min(l2_reg, 1e-4)`` L2 floor.
     """
     N = len(y_tr)
     if N <= 2:
@@ -451,17 +459,21 @@ def _loo_bits_gaussian_ridge(
     x_mu = np.mean(X, axis=0)
     Xc = X - x_mu
     yc = y_tr - y_mu
-    lam = float(N) * float(l2_reg)
-    if K > N and lam > 1e-12:
-        G = (Xc @ Xc.T) + lam * np.eye(N, dtype=np.float64)
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
+    lam_vec = float(N) * reg_vec
+    if K > N and float(np.min(lam_vec)) > 1e-12:
+        inv_lam = 1.0 / lam_vec
+        G = (Xc * inv_lam[None, :]) @ Xc.T + np.eye(N, dtype=np.float64)
         try:
             G_inv = np.linalg.inv(G)
         except np.linalg.LinAlgError:
             G_inv = np.linalg.pinv(G)
-        resid = lam * (G_inv @ yc)
-        h = np.clip((1.0 / float(N)) + 1.0 - lam * np.diag(G_inv), 0.0, 1.0 - 1e-4)
+        resid = G_inv @ yc
+        h = np.clip((1.0 / float(N)) + 1.0 - np.diag(G_inv), 0.0, 1.0 - 1e-4)
     else:
-        A = (Xc.T @ Xc) + lam * np.eye(K, dtype=np.float64)
+        A = (Xc.T @ Xc) + np.diag(lam_vec)
         try:
             w = np.linalg.solve(A, Xc.T @ yc)
             Z = np.linalg.solve(A, Xc.T)  # (K, N)
@@ -487,26 +499,37 @@ def _hypersphere_compress_readout_binary(
     y_va: Optional[np.ndarray],
     alpha: float,
     val_mode_used: str = "none",
+    protected_ids: Optional[Set[int]] = None,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[List[int], np.ndarray, float, int]:
-    """Post-Layer-Cake conformal hypersphere compression of readout weights (binary logistic)."""
-    if len(active_ids) < 2:
+    """Post-Layer-Cake conformal hypersphere compression of readout weights (binary logistic).
+    Never evicts columns in ``protected_ids``."""
+    prot = protected_ids or set()
+    disc_pos = [j for j, cid in enumerate(active_ids) if cid not in prot]
+    if len(disc_pos) < 2:
         return active_ids, w, b, 0
     X = F_tr[:, active_ids]
     N, K = X.shape
     p = _sigmoid(X @ w + b)
     v = p * (1.0 - p)
-    H = (X.T * v[None, :]) @ X + (float(N) * l2_reg + 1e-6) * np.eye(K)
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
+    H = (X.T * v[None, :]) @ X + np.diag(float(N) * reg_vec + 1e-6)
     try:
         se = np.sqrt(np.maximum(np.diag(np.linalg.inv(H)), 1e-12))
     except np.linalg.LinAlgError:
         return active_ids, w, b, 0
-    comp = compress_feature_hypersphere(w, se=se, alpha=alpha, mode="l1_soft")
-    keep = [j for j in range(K) if comp["nonzero_mask"][j]]
+    comp = compress_feature_hypersphere(w[disc_pos], se=se[disc_pos], alpha=alpha, mode="l1_soft")
+    keep_disc = {disc_pos[idx] for idx in range(len(disc_pos)) if comp["nonzero_mask"][idx]}
+    keep = [j for j in range(K) if (active_ids[j] in prot) or (j in keep_disc)]
     n_zeroed = K - len(keep)
     if n_zeroed == 0 or not keep:
         return active_ids, w, b, 0
     cand_ids = [active_ids[j] for j in keep]
-    cand_w, cand_b = _solve_binary_logistic(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+    cand_w, cand_b = _solve_binary_logistic(
+        F_tr, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=unpenalized_prefix,
+    )
     if F_va is not None and y_va is not None:
         orig_bits = _nll_bits_binary(F_va[:, active_ids] @ w + b, y_va)
         new_bits = _nll_bits_binary(F_va[:, cand_ids] @ cand_w + cand_b, y_va)
@@ -514,8 +537,12 @@ def _hypersphere_compress_readout_binary(
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
     elif val_mode_used == "loo":
-        orig_bits = _loo_bits_binary_logistic(F_tr, y_tr, active_ids, w, b, l2_reg)
-        new_bits = _loo_bits_binary_logistic(F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg)
+        orig_bits = _loo_bits_binary_logistic(
+            F_tr, y_tr, active_ids, w, b, l2_reg, unpenalized_prefix=unpenalized_prefix,
+        )
+        new_bits = _loo_bits_binary_logistic(
+            F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg, unpenalized_prefix=unpenalized_prefix,
+        )
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
     return cand_ids, cand_w, cand_b, n_zeroed
@@ -532,27 +559,38 @@ def _hypersphere_compress_readout_gaussian(
     y_va: Optional[np.ndarray],
     alpha: float,
     val_mode_used: str = "none",
+    protected_ids: Optional[Set[int]] = None,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[List[int], np.ndarray, float, int]:
-    """Post-Layer-Cake conformal hypersphere compression of readout weights (Gaussian ridge)."""
-    if len(active_ids) < 2:
+    """Post-Layer-Cake conformal hypersphere compression of readout weights (Gaussian ridge).
+    Never evicts columns in ``protected_ids``."""
+    prot = protected_ids or set()
+    disc_pos = [j for j, cid in enumerate(active_ids) if cid not in prot]
+    if len(disc_pos) < 2:
         return active_ids, w, b, 0
     X = F_tr[:, active_ids]
     N, K = X.shape
     Xc = X - np.mean(X, axis=0, keepdims=True)
     resid = y_tr - (X @ w + b)
     sig2 = max(float(np.mean(resid * resid)), 1e-12)
-    H = (Xc.T @ Xc) + (float(N) * l2_reg + 1e-6) * np.eye(K)
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
+    H = (Xc.T @ Xc) + np.diag(float(N) * reg_vec + 1e-6)
     try:
         se = np.sqrt(np.maximum(sig2 * np.diag(np.linalg.inv(H)), 1e-12))
     except np.linalg.LinAlgError:
         return active_ids, w, b, 0
-    comp = compress_feature_hypersphere(w, se=se, alpha=alpha, mode="l1_soft")
-    keep = [j for j in range(K) if comp["nonzero_mask"][j]]
+    comp = compress_feature_hypersphere(w[disc_pos], se=se[disc_pos], alpha=alpha, mode="l1_soft")
+    keep_disc = {disc_pos[idx] for idx in range(len(disc_pos)) if comp["nonzero_mask"][idx]}
+    keep = [j for j in range(K) if (active_ids[j] in prot) or (j in keep_disc)]
     n_zeroed = K - len(keep)
     if n_zeroed == 0 or not keep:
         return active_ids, w, b, 0
     cand_ids = [active_ids[j] for j in keep]
-    cand_w, cand_b = _solve_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+    cand_w, cand_b = _solve_gaussian_ridge(
+        F_tr, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=unpenalized_prefix,
+    )
     if F_va is not None and y_va is not None:
         yv = np.asarray(y_va, dtype=np.float64)
         Xv = np.asarray(F_va, dtype=np.float64)
@@ -561,8 +599,8 @@ def _hypersphere_compress_readout_gaussian(
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
     elif val_mode_used == "loo":
-        orig_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, active_ids, l2_reg)
-        new_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg)
+        orig_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, active_ids, l2_reg, unpenalized_prefix=unpenalized_prefix)
+        new_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg, unpenalized_prefix=unpenalized_prefix)
         if new_bits > orig_bits + 2.0 * float(n_zeroed):
             return active_ids, w, b, 0
     return cand_ids, cand_w, cand_b, n_zeroed
@@ -921,14 +959,19 @@ def _eval_val_binary(
     l2_reg: float,
     val_mode_used: str,
     seed: int = 0,
+    unpenalized_prefix: int = 0,
 ) -> float:
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
         lg = np.full(len(y_va), float(b), dtype=np.float64) if not ids else (F_va[:, ids] @ w + float(b))
         return _nll_bits_binary(lg, y_va)
     if val_mode_used == "loo":
-        return _loo_bits_binary_logistic(F_tr, y_tr, ids, w, b, l2_reg)
+        return _loo_bits_binary_logistic(
+            F_tr, y_tr, ids, w, b, l2_reg, unpenalized_prefix=unpenalized_prefix,
+        )
     if val_mode_used == "kfold":
-        return _kfold_bits_binary_logistic(F_tr, y_tr, ids, l2_reg, seed=seed)
+        return _kfold_bits_binary_logistic(
+            F_tr, y_tr, ids, l2_reg, seed=seed, unpenalized_prefix=unpenalized_prefix,
+        )
     return math.inf
 
 
@@ -951,13 +994,14 @@ def _layer_cake_fit_binary_backtrack(
     val_mode_used: str,
     hypersphere_compress: bool,
     max_lookahead: int,
+    allow_interactions: bool,
+    propose_representations: bool,
     confounder_cols: Optional[Sequence[int]],
     seed: int,
 ) -> Dict[str, object]:
-    """Selective structural backtracking Layer-Cake solver for binary classification.
+    """Selective structural backtracking + optional representation proposal for binary classification.
 
-    Augments forward CMI peeling + Joint Back-Solve with three economical,
-    adaptive-selection-cost-accounted reconsideration mechanisms:
+    Augments forward CMI peeling + Joint Back-Solve with four adaptive-cost-accounted mechanisms:
     - Signal A (sub-batch salvage): when a candidate batch fails validation, tests
       individual candidates paying Kraft tax ``log2(len(picked) + 1)`` bits.
     - Signal B (adaptive-cost backward drop-one): O(N_va * K) validation-gradient
@@ -966,11 +1010,18 @@ def _layer_cake_fit_binary_backtrack(
       prevent ping-pong thrashing (never evicting protected ``confounder_cols``).
     - Signal C (bounded provisional lookahead): at most ``max_lookahead`` 1-step bridge
       attempts when the top CMI candidate fails immediate validation (``+2.0`` bits branch tax).
+    - Signal D (opt-in ``propose_representations=True``):
+      1. Unsupervised Marchenko-Pastur spiked-PC basis (``pc_factor`` + confounder-whitened
+         ``pc_resid``, zero y-leakage, exact permutation FWER);
+      2. Unified spectral residual-Hessian ``H_r = (1/N) Z^T diag(r_std) Z`` on binary
+         residuals ``r = y - sigmoid(eta)``, calibrated by exact joint union-max permutation
+         across diagonal, off-diagonal, and spectral channels and gated by Val/LOO MDL.
     """
-    N_tr, M = F_tr.shape
+    N_tr, M_orig = F_tr.shape
     p0 = float(np.clip(np.mean(y_tr), 1e-6, 1.0 - 1e-6))
     b0 = math.log(p0 / (1.0 - p0))
-    if F_va is not None and y_va is not None:
+    has_va = F_va is not None and y_va is not None
+    if has_va:
         F_va = np.asarray(F_va, dtype=np.float64)
         y_va = np.asarray(y_va, dtype=np.float64)
 
@@ -978,24 +1029,49 @@ def _layer_cake_fit_binary_backtrack(
     if confounder_cols is not None:
         for cid in confounder_cols:
             ci = int(cid)
-            if 0 <= ci < M and ci not in conf_ids:
+            if 0 <= ci < M_orig and ci not in conf_ids:
                 conf_ids.append(ci)
     conf_set = set(conf_ids)
-
-    active_ids: List[int] = list(conf_ids)
     n_conf = len(conf_ids)
-    if active_ids:
-        w, b = _solve_binary_logistic(F_tr, y_tr, active_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
-        lg_tr = F_tr[:, active_ids] @ w + b
+
+    mu_orig = np.mean(F_tr, axis=0) if M_orig > 0 else np.zeros(0, dtype=np.float64)
+    sd_raw = np.std(F_tr, axis=0) if M_orig > 0 else np.zeros(0, dtype=np.float64)
+    sd_orig = np.where(sd_raw > 1e-8, sd_raw, 1.0)
+    Z_tr = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
+    Z_va = (F_va - mu_orig[None, :]) / sd_orig[None, :] if has_va else None
+    if conf_ids:
+        Z_tr[:, conf_ids] = 0.0
+        if Z_va is not None:
+            Z_va[:, conf_ids] = 0.0
+
+    F_tr_aug = F_tr.copy()
+    F_va_aug = F_va.copy() if has_va else None
+    rule_bits_aug = None if rule_bits is None else np.asarray(rule_bits, dtype=np.float64).copy()
+
+    interaction_pairs_all: List[Tuple[int, int]] = []
+    rep_specs: Dict[int, Dict[str, object]] = {}
+    used_rep_keys: Set[str] = set()
+
+    active_aug_ids: List[int] = list(conf_ids)
+    if active_aug_ids:
+        w_aug, b = _solve_binary_logistic(F_tr_aug, y_tr, active_aug_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
     else:
-        w = np.zeros(0, dtype=np.float64)
+        w_aug = np.zeros(0, dtype=np.float64)
         b = b0
         lg_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = _eval_val_binary(F_tr, y_tr, F_va, y_va, active_ids, w, b, l2_reg, val_mode_used, seed=seed)
+    best_va_bits = _eval_val_binary(
+        F_tr_aug, y_tr, F_va_aug, y_va, active_aug_ids, w_aug, b, l2_reg, val_mode_used,
+        seed=seed, unpenalized_prefix=n_conf,
+    )
 
     n_solves = 0
     n_screens = 0
     lookahead_used = 0
+    interaction_used = 0
+    hess_used = 0
+    pc_basis_checked = False
+    Vr_cached: Optional[np.ndarray] = None
     evicted_ban: Set[int] = set()
     events: List[str] = []
     history = []
@@ -1005,11 +1081,15 @@ def _layer_cake_fit_binary_backtrack(
         nonlocal n_solves
         if not ids:
             return np.zeros(0, dtype=np.float64), b0, _eval_val_binary(
-                F_tr, y_tr, F_va, y_va, [], np.zeros(0, dtype=np.float64), b0, l2_reg, val_mode_used, seed=seed + s_off
+                F_tr_aug, y_tr, F_va_aug, y_va, [], np.zeros(0, dtype=np.float64), b0,
+                l2_reg, val_mode_used, seed=seed + s_off,
             )
         n_solves += 1
-        wi, bi = _solve_binary_logistic(F_tr, y_tr, ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
-        vi = _eval_val_binary(F_tr, y_tr, F_va, y_va, ids, wi, bi, l2_reg, val_mode_used, seed=seed + s_off)
+        wi, bi = _solve_binary_logistic(F_tr_aug, y_tr, ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        vi = _eval_val_binary(
+            F_tr_aug, y_tr, F_va_aug, y_va, ids, wi, bi, l2_reg, val_mode_used,
+            seed=seed + s_off, unpenalized_prefix=n_conf,
+        )
         return wi, bi, vi
 
     def _backward_drop_pass(ids: List[int], wi: np.ndarray, bi: float, vi: float):
@@ -1018,16 +1098,19 @@ def _layer_cake_fit_binary_backtrack(
         cur_ids, cur_w, cur_b, cur_v = list(ids), wi, bi, vi
         while len(cur_ids) >= 2:
             K_c = len(cur_ids)
-            X_cur = F_tr[:, cur_ids]
+            X_cur = F_tr_aug[:, cur_ids]
             p_cur = _sigmoid(X_cur @ cur_w + cur_b)
             v_cur = p_cur * (1.0 - p_cur)
-            H = (X_cur.T * v_cur[None, :]) @ X_cur + (float(N_tr) * l2_reg + 1e-6) * np.eye(K_c)
+            reg_vec = np.full(K_c, float(l2_reg), dtype=np.float64)
+            if n_conf > 0:
+                reg_vec[:min(K_c, n_conf)] = min(float(l2_reg), 1e-4)
+            H = (X_cur.T * v_cur[None, :]) @ X_cur + np.diag(float(N_tr) * reg_vec + 1e-6)
             se = np.sqrt(np.maximum(np.diag(np.linalg.pinv(H)), 1e-12))
             z_stats = np.abs(cur_w) / se
 
             val_suspect: List[int] = []
-            if val_mode_used == "holdout" and F_va is not None and y_va is not None:
-                Xv = F_va[:, cur_ids]
+            if val_mode_used == "holdout" and F_va_aug is not None and y_va is not None:
+                Xv = F_va_aug[:, cur_ids]
                 pv = _sigmoid(Xv @ cur_w + cur_b)
                 g_val = (Xv.T @ (pv - y_va)) / float(len(y_va))
                 drop_gain = cur_w * g_val
@@ -1041,16 +1124,16 @@ def _layer_cake_fit_binary_backtrack(
             best_drop = None
             best_dv = cur_v
             e_cur_va = None
-            if val_mode_used == "holdout" and F_va is not None and y_va is not None:
-                lg_c = F_va[:, cur_ids] @ cur_w + cur_b
+            if val_mode_used == "holdout" and F_va_aug is not None and y_va is not None:
+                lg_c = F_va_aug[:, cur_ids] @ cur_w + cur_b
                 e_cur_va = np.logaddexp(0.0, lg_c) - y_va * lg_c
             pair_z_thr = max(2.0, math.sqrt(2.0 * math.log(float(len(cand_pos) + 1))))
             for j in cand_pos:
                 sub_ids = cur_ids[:j] + cur_ids[j + 1:]
                 sw, sb, sv = _solve_and_eval(sub_ids)
                 paired_ok = True
-                if e_cur_va is not None and F_va is not None and y_va is not None:
-                    lg_s = np.full(len(y_va), float(sb)) if not sub_ids else (F_va[:, sub_ids] @ sw + float(sb))
+                if e_cur_va is not None and F_va_aug is not None and y_va is not None:
+                    lg_s = np.full(len(y_va), float(sb)) if not sub_ids else (F_va_aug[:, sub_ids] @ sw + float(sb))
                     d_i = e_cur_va - (np.logaddexp(0.0, lg_s) - y_va * lg_s)
                     sd_d = float(np.std(d_i))
                     t_pair = float(np.mean(d_i)) / (sd_d / math.sqrt(float(len(d_i))) + 1e-12)
@@ -1067,11 +1150,80 @@ def _layer_cake_fit_binary_backtrack(
             events.append(f"backward_evict({dropped_id})")
         return cur_ids, cur_w, cur_b, cur_v
 
+    def _try_unsupervised_pc_basis_binary(layer_idx: int) -> Tuple[bool, float]:
+        nonlocal pc_basis_checked, Vr_cached, n_screens, n_solves
+        nonlocal F_tr_aug, F_va_aug, rule_bits_aug, active_aug_ids, w_aug, b, best_va_bits, lg_tr
+        if not pc_basis_checked:
+            pc_basis_checked = True
+            Vr_cached = _detect_spiked_pcs(Z_tr)
+        if Vr_cached is None:
+            return False, 0.0
+        r_sp = Vr_cached.shape[1]
+        pc_tr = Z_tr @ Vr_cached
+        res_tr = Z_tr - pc_tr @ Vr_cached.T
+        non_conf_idx = [j for j in range(M_orig) if j not in conf_set]
+        res_scaled_cols = []
+        pool_specs: List[Dict[str, object]] = []
+        for k in range(r_sp):
+            vk = Vr_cached[:, k]
+            supp_k = [int(j) for j in np.where(np.abs(vk) >= 1.5 / math.sqrt(float(max(1, M_orig))))[0]]
+            pool_specs.append(dict(kind="pc_factor", vec=vk, support=supp_k, key=f"pc_factor:{k}"))
+        for j in non_conf_idx:
+            # Unsupervised (X-only) standardization so logistic L2 treats pc_resid on unit scale
+            sc_j = 1.0 / max(float(np.std(res_tr[:, j])), 0.1)
+            res_scaled_cols.append(res_tr[:, j] * sc_j)
+            pool_specs.append(dict(kind="pc_resid", feat=j, Vr=Vr_cached, scale=sc_j, key=f"pc_resid:{j}"))
+        pool_tr = np.column_stack([pc_tr] + res_scaled_cols) if res_scaled_cols else pc_tr
+        ban_pool = {idx for idx, sp in enumerate(pool_specs) if sp["key"] in used_rep_keys}
+        n_screens += 1
+        scr_pc = cmi_screen_binary(
+            lg_tr, pool_tr, y_tr, ban_pool,
+            n_null=n_null, alpha=alpha, round_tax_bits=2.0,
+            threshold_mode="max", null_mode=null_mode, seed=seed + 419 * layer_idx,
+        )
+        net_pc = scr_pc["net_bits"]
+        pick_pc: List[int] = []
+        for idx in np.argsort(-net_pc):
+            idx = int(idx)
+            if idx in ban_pool or net_pc[idx] <= 0.0:
+                break
+            pick_pc.append(idx)
+            if len(pick_pc) >= min(4, per_layer_k):
+                break
+        if not pick_pc:
+            return False, 0.0
+        new_tr_cols = [pool_tr[:, idx] for idx in pick_pc]
+        new_va_cols = [_eval_rep_spec(pool_specs[idx], Z_va) for idx in pick_pc] if (has_va and Z_va is not None) else None
+        start_col = F_tr_aug.shape[1]
+        F_tr_cand = np.column_stack([F_tr_aug] + new_tr_cols)
+        F_va_cand = np.column_stack([F_va_aug] + new_va_cols) if (has_va and F_va_aug is not None and new_va_cols is not None) else None
+        cand_ids = active_aug_ids + list(range(start_col, start_col + len(pick_pc)))
+        n_solves += 1
+        cw, cb = _solve_binary_logistic(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        cv = _eval_val_binary(
+            F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used,
+            seed=seed + layer_idx, unpenalized_prefix=n_conf,
+        )
+        if val_mode_used == "none" or cv < best_va_bits - 2.0:
+            F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
+            if rule_bits_aug is not None:
+                rule_bits_aug = np.append(rule_bits_aug, np.zeros(len(pick_pc), dtype=np.float64))
+            for offset, idx in enumerate(pick_pc):
+                sp = pool_specs[idx]
+                rep_specs[start_col + offset] = sp
+                used_rep_keys.add(str(sp["key"]))
+            cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
+            active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
+            lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b if active_aug_ids else np.full(N_tr, b)
+            events.append(f"rep_pc_basis({[pool_specs[i]['kind'] for i in pick_pc]})")
+            return True, float(scr_pc["cmi_bits"][pick_pc[0]])
+        return False, 0.0
+
     for layer in range(1, max_layers + 1):
         round_tax = _kraft_round_tax(layer, use_kraft_round_tax)
         n_screens += 1
         scr = cmi_screen_binary(
-            lg_tr, F_tr, y_tr, set(active_ids) | evicted_ban, rule_bits=rule_bits,
+            lg_tr, F_tr_aug, y_tr, set(active_aug_ids) | evicted_ban, rule_bits=rule_bits_aug,
             n_null=n_null, alpha=alpha, round_tax_bits=round_tax,
             threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 97 * layer,
         )
@@ -1080,12 +1232,12 @@ def _layer_cake_fit_binary_backtrack(
         picked: List[int] = []
         for idx in order:
             idx = int(idx)
-            if idx in active_ids or idx in evicted_ban or net[idx] <= 0.0:
+            if idx in active_aug_ids or idx in evicted_ban or net[idx] <= 0.0:
                 break
             if picked and max_corr < 1.0:
-                x_cand = F_tr[:, idx] - float(np.mean(F_tr[:, idx]))
+                x_cand = F_tr_aug[:, idx] - float(np.mean(F_tr_aug[:, idx]))
                 n_c = float(np.linalg.norm(x_cand)) + 1e-12
-                P = F_tr[:, picked] - np.mean(F_tr[:, picked], axis=0, keepdims=True)
+                P = F_tr_aug[:, picked] - np.mean(F_tr_aug[:, picked], axis=0, keepdims=True)
                 n_p = np.linalg.norm(P, axis=0) + 1e-12
                 if float(np.max(np.abs((P.T @ x_cand) / (n_p * n_c)))) > max_corr:
                     continue
@@ -1093,104 +1245,247 @@ def _layer_cake_fit_binary_backtrack(
             if len(picked) >= per_layer_k:
                 break
 
-        if not picked:
-            stop_reason = f"cmi_sampling_floor_at_layer_{layer}"
-            break
-
         accepted = False
-        cand_ids = active_ids + picked
-        cw, cb, cv = _solve_and_eval(cand_ids, s_off=layer)
-        gain_ok = (
-            val_mode_used == "none"
-            or ((cv < best_va_bits) if min_val_gain_bits == 0.0 else (cv <= best_va_bits - min_val_gain_bits))
-        )
-        if gain_ok:
-            cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
-            gain_ok2 = (
+        top_cmi_rec = float(scr["cmi_bits"][picked[0]]) if picked else 0.0
+        if picked:
+            cand_ids = active_aug_ids + picked
+            cw, cb, cv = _solve_and_eval(cand_ids, s_off=layer)
+            gain_ok = (
                 val_mode_used == "none"
                 or ((cv < best_va_bits) if min_val_gain_bits == 0.0 else (cv <= best_va_bits - min_val_gain_bits))
             )
-            if gain_ok2:
-                active_ids, w, b, best_va_bits = cw_ids, cw, cb, cv
-                lg_tr = F_tr[:, active_ids] @ w + b if active_ids else np.full(N_tr, b)
-                accepted = True
-        else:
-            # Signal A: Sub-batch salvage (paying Kraft cost log2(len(picked) + 1))
-            if len(picked) > 1:
-                salv_tax = math.log2(float(len(picked) + 1))
-                salv_ids = list(active_ids)
-                salv_w, salv_b, salv_v = w, b, best_va_bits
-                for cid in picked:
-                    tw, tb, tv = _solve_and_eval(salv_ids + [cid], s_off=layer)
-                    req = salv_tax if len(salv_ids) == len(active_ids) else 0.5
-                    if tv < salv_v - req:
-                        salv_ids = salv_ids + [cid]
-                        salv_w, salv_b, salv_v = tw, tb, tv
-                    else:
-                        evicted_ban.add(cid)
-                if len(salv_ids) > len(active_ids):
-                    salv_ids, salv_w, salv_b, salv_v = _backward_drop_pass(salv_ids, salv_w, salv_b, salv_v)
-                    if salv_v < best_va_bits - salv_tax:
-                        n_kept = len(salv_ids) - len(active_ids)
-                        active_ids, w, b, best_va_bits = salv_ids, salv_w, salv_b, salv_v
-                        lg_tr = F_tr[:, active_ids] @ w + b
-                        events.append(f"salvage_layer_{layer}(kept={n_kept}/{len(picked)})")
-                        accepted = True
-
-            # Signal C: Bounded provisional 1-step lookahead bridge
-            if not accepted and lookahead_used < max_lookahead:
-                lookahead_used += 1
-                seed_id = picked[0]
-                prov_ids = active_ids + [seed_id]
-                pw, pb, _ = _solve_and_eval(prov_ids, s_off=layer)
-                prov_lg = F_tr[:, prov_ids] @ pw + pb
-                n_screens += 1
-                scr2 = cmi_screen_binary(
-                    prov_lg, F_tr, y_tr, set(prov_ids) | evicted_ban, rule_bits=rule_bits,
-                    n_null=n_null, alpha=alpha, round_tax_bits=2.0,
-                    threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 701 * layer,
+            if gain_ok:
+                cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
+                gain_ok2 = (
+                    val_mode_used == "none"
+                    or ((cv < best_va_bits) if min_val_gain_bits == 0.0 else (cv <= best_va_bits - min_val_gain_bits))
                 )
-                top2 = int(np.argmax(scr2["net_bits"]))
-                if float(scr2["net_bits"][top2]) > 0.0:
-                    br_ids = prov_ids + [top2]
-                    bw, bb, bv = _solve_and_eval(br_ids, s_off=layer)
-                    br_ids, bw, bb, bv = _backward_drop_pass(br_ids, bw, bb, bv)
-                    if bv < best_va_bits - 2.0:
-                        active_ids, w, b, best_va_bits = br_ids, bw, bb, bv
-                        lg_tr = F_tr[:, active_ids] @ w + b
-                        events.append(f"lookahead_bridge({seed_id}->{top2})")
+                if gain_ok2:
+                    active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
+                    lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b if active_aug_ids else np.full(N_tr, b)
+                    accepted = True
+            else:
+                # Signal A: Sub-batch salvage (paying Kraft cost log2(len(picked) + 1))
+                if len(picked) > 1:
+                    salv_tax = math.log2(float(len(picked) + 1))
+                    salv_ids = list(active_aug_ids)
+                    salv_w, salv_b, salv_v = w_aug, b, best_va_bits
+                    for cid in picked:
+                        tw, tb, tv = _solve_and_eval(salv_ids + [cid], s_off=layer)
+                        req = salv_tax if len(salv_ids) == len(active_aug_ids) else 0.5
+                        if tv < salv_v - req:
+                            salv_ids = salv_ids + [cid]
+                            salv_w, salv_b, salv_v = tw, tb, tv
+                        else:
+                            evicted_ban.add(cid)
+                    if len(salv_ids) > len(active_aug_ids):
+                        salv_ids, salv_w, salv_b, salv_v = _backward_drop_pass(salv_ids, salv_w, salv_b, salv_v)
+                        if salv_v < best_va_bits - salv_tax:
+                            n_kept = len(salv_ids) - len(active_aug_ids)
+                            active_aug_ids, w_aug, b, best_va_bits = salv_ids, salv_w, salv_b, salv_v
+                            lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                            events.append(f"salvage_layer_{layer}(kept={n_kept}/{len(picked)})")
+                            accepted = True
+
+                # Signal C: Bounded provisional 1-step lookahead bridge
+                if not accepted and lookahead_used < max_lookahead:
+                    lookahead_used += 1
+                    seed_id = picked[0]
+                    prov_ids = active_aug_ids + [seed_id]
+                    pw, pb, _ = _solve_and_eval(prov_ids, s_off=layer)
+                    prov_lg = F_tr_aug[:, prov_ids] @ pw + pb
+                    n_screens += 1
+                    scr2 = cmi_screen_binary(
+                        prov_lg, F_tr_aug, y_tr, set(prov_ids) | evicted_ban, rule_bits=rule_bits_aug,
+                        n_null=n_null, alpha=alpha, round_tax_bits=2.0,
+                        threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 701 * layer,
+                    )
+                    top2 = int(np.argmax(scr2["net_bits"]))
+                    if float(scr2["net_bits"][top2]) > 0.0:
+                        br_ids = prov_ids + [top2]
+                        bw, bb, bv = _solve_and_eval(br_ids, s_off=layer)
+                        br_ids, bw, bb, bv = _backward_drop_pass(br_ids, bw, bb, bv)
+                        if bv < best_va_bits - 2.0:
+                            active_aug_ids, w_aug, b, best_va_bits = br_ids, bw, bb, bv
+                            lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                            events.append(f"lookahead_bridge({seed_id}->{top2})")
+                            accepted = True
+
+        # Stall-only Signal D (parity with Gaussian layer_cake_fit_gaussian):
+        if not accepted and propose_representations:
+            if not pc_basis_checked:
+                pc_basis_checked = True
+                Vr_cached = _detect_spiked_pcs(Z_tr)
+            if Vr_cached is not None and Vr_cached.shape[1] >= 1:
+                ok_pc, cmi_pc = _try_unsupervised_pc_basis_binary(layer)
+                if ok_pc:
+                    top_cmi_rec = cmi_pc
+                    accepted = True
+
+        if not accepted and propose_representations and hess_used < 3:
+            n_screens += 1
+            r_bin = y_tr - _sigmoid(lg_tr)
+            cands = _propose_hessian_candidates(
+                Z_tr, r_bin, used_rep_keys, n_null=n_null, alpha=alpha, seed=seed + 521 * layer,
+            )
+            if cands:
+                best_cand = None
+                best_gain = 0.0
+                base_tax = 3.5 if (val_mode_used == "loo" and N_tr < 80) else 2.5
+                dof_slope = 1.0 if (val_mode_used == "loo" and N_tr < 80) else 0.75
+                for sp in cands:
+                    col_tr = _eval_rep_spec(sp, Z_tr)
+                    col_va = _eval_rep_spec(sp, Z_va) if (has_va and Z_va is not None) else None
+                    new_id = F_tr_aug.shape[1]
+                    F_tr_c = np.column_stack([F_tr_aug, col_tr])
+                    F_va_c = np.column_stack([F_va_aug, col_va]) if (has_va and F_va_aug is not None and col_va is not None) else None
+                    cand_ids = active_aug_ids + [new_id]
+                    n_solves += 1
+                    cw, cb = _solve_binary_logistic(F_tr_c, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+                    cv = _eval_val_binary(
+                        F_tr_c, y_tr, F_va_c, y_va, cand_ids, cw, cb, l2_reg, val_mode_used,
+                        seed=seed + layer, unpenalized_prefix=n_conf,
+                    )
+                    tax = base_tax + dof_slope * float(_rep_spec_dof(sp))
+                    gain = (best_va_bits - cv) - tax if val_mode_used != "none" else 1.0
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_cand = (sp, F_tr_c, F_va_c, cand_ids, cw, cb, cv)
+                if best_cand is not None:
+                    sp, F_tr_aug, F_va_aug, active_aug_ids, w_aug, b, best_va_bits = best_cand
+                    if rule_bits_aug is not None:
+                        rule_bits_aug = np.append(rule_bits_aug, 0.0)
+                    rep_specs[active_aug_ids[-1]] = sp
+                    used_rep_keys.add(str(sp["key"]))
+                    if sp["kind"] == "bilinear_pair":
+                        interaction_pairs_all.append(tuple(sp["pair"]))
+                    lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                    hess_used += 1
+                    top_cmi_rec = max(0.0, best_gain)
+                    events.append(f"rep_hess({sp['kind']})")
+                    accepted = True
+        elif not accepted and allow_interactions and not propose_representations and interaction_used < 2 and M_orig >= 2:
+            # Backward-compatible budgeted pairwise XOR interaction screen in backtrack mode
+            pool_set = [i for i in active_aug_ids if i < M_orig and i not in conf_set]
+            if len(pool_set) < min(24, M_orig):
+                r_cur = y_tr - _sigmoid(lg_tr)
+                s_lin = np.abs(r_cur @ Z_tr)
+                order_p = list(range(M_orig)) if M_orig <= 28 else list(np.argsort(-s_lin))
+                for ci in order_p:
+                    if ci not in conf_set and ci not in pool_set:
+                        pool_set.append(int(ci))
+                    if len(pool_set) >= min(24, M_orig):
+                        break
+            cand_pairs = [
+                (min(pool_set[i], pool_set[j]), max(pool_set[i], pool_set[j]))
+                for i in range(len(pool_set)) for j in range(i + 1, len(pool_set))
+                if (min(pool_set[i], pool_set[j]), max(pool_set[i], pool_set[j])) not in interaction_pairs_all
+            ]
+            if cand_pairs:
+                P_tr = np.column_stack([Z_tr[:, a] * Z_tr[:, bp] for a, bp in cand_pairs])
+                n_screens += 1
+                scr_i = cmi_screen_binary(
+                    lg_tr, P_tr, y_tr, set(),
+                    n_null=n_null, alpha=alpha, round_tax_bits=2.5,
+                    threshold_mode="max", null_mode=null_mode, seed=seed + 521 * layer,
+                )
+                bi = int(np.argmax(scr_i["net_bits"]))
+                if float(scr_i["net_bits"][bi]) > 0.0:
+                    a, bp = cand_pairs[bi]
+                    sp = dict(kind="bilinear_pair", pair=(a, bp), key=f"bilinear_pair:{a},{bp}")
+                    col_tr = _eval_rep_spec(sp, Z_tr)
+                    col_va = _eval_rep_spec(sp, Z_va) if (has_va and Z_va is not None) else None
+                    new_id = F_tr_aug.shape[1]
+                    F_tr_c = np.column_stack([F_tr_aug, col_tr])
+                    F_va_c = np.column_stack([F_va_aug, col_va]) if (has_va and F_va_aug is not None and col_va is not None) else None
+                    cand_ids = active_aug_ids + [new_id]
+                    n_solves += 1
+                    cw, cb = _solve_binary_logistic(F_tr_c, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+                    cv = _eval_val_binary(
+                        F_tr_c, y_tr, F_va_c, y_va, cand_ids, cw, cb, l2_reg, val_mode_used,
+                        seed=seed + layer, unpenalized_prefix=n_conf,
+                    )
+                    if val_mode_used == "none" or cv < best_va_bits - 2.5:
+                        F_tr_aug, F_va_aug = F_tr_c, F_va_c
+                        if rule_bits_aug is not None:
+                            rule_bits_aug = np.append(rule_bits_aug, 0.0)
+                        interaction_pairs_all.append((a, bp))
+                        rep_specs[new_id] = sp
+                        used_rep_keys.add(str(sp["key"]))
+                        active_aug_ids, w_aug, b, best_va_bits = cand_ids, cw, cb, cv
+                        lg_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                        interaction_used += 1
+                        top_cmi_rec = float(scr_i["cmi_bits"][bi])
+                        events.append(f"interaction_xor({a}*{bp})")
                         accepted = True
 
         if not accepted:
-            stop_reason = f"val_sampling_floor_at_layer_{layer}"
+            stop_reason = (
+                f"cmi_sampling_floor_at_layer_{layer}" if not picked
+                else f"val_sampling_floor_at_layer_{layer}"
+            )
             break
 
         history.append(dict(
             layer=layer,
-            n_active=len(active_ids),
+            n_active=len(active_aug_ids),
             n_pruned=0,
             floor_bits=round(float(scr["floor_bits"]), 3),
             round_tax_bits=round(float(round_tax), 3),
-            top_cmi_bits=round(float(scr["cmi_bits"][picked[0]]), 3),
+            top_cmi_bits=round(top_cmi_rec, 3),
             val_bits=round(best_va_bits, 2) if math.isfinite(best_va_bits) else None,
         ))
 
     n_hs_zeroed = 0
-    if hypersphere_compress and not conf_set and len(active_ids) >= 2:
-        active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
-            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
+    if hypersphere_compress and not rep_specs and len(active_aug_ids) >= 2:
+        active_aug_ids, w_aug, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
+            F_tr_aug, y_tr, active_aug_ids, w_aug, b, l2_reg, F_va_aug, y_va, alpha,
+            val_mode_used=val_mode_used, protected_ids=conf_set, unpenalized_prefix=n_conf,
         )
+
+    lin_pos = [j for j, cid in enumerate(active_aug_ids) if cid < M_orig]
+    rep_pos = [j for j, cid in enumerate(active_aug_ids) if cid >= M_orig]
+    active_ids = [active_aug_ids[j] for j in lin_pos]
+    w = w_aug[lin_pos] if lin_pos else np.zeros(0, dtype=np.float64)
+
+    active_rep_specs = [rep_specs[active_aug_ids[j]] for j in rep_pos]
+    active_rep_weights = w_aug[rep_pos] if rep_pos else np.zeros(0, dtype=np.float64)
+
+    pair_pos = [j for j in rep_pos if rep_specs[active_aug_ids[j]]["kind"] == "bilinear_pair"]
+    active_int_pairs = [tuple(rep_specs[active_aug_ids[j]]["pair"]) for j in pair_pos]
+    int_weights = w_aug[pair_pos] if pair_pos else np.zeros(0, dtype=np.float64)
+
+    proposed_features = [
+        dict(
+            kind=sp["kind"],
+            support=sorted(_rep_spec_support(sp)),
+            dof=_rep_spec_dof(sp),
+            weight=float(wi),
+        )
+        for sp, wi in zip(active_rep_specs, active_rep_weights)
+    ]
+    support_ids: Set[int] = set(active_ids)
+    for sp in active_rep_specs:
+        support_ids |= _rep_spec_support(sp)
+    effective_dof = len(active_ids) + sum(_rep_spec_dof(sp) for sp in active_rep_specs)
 
     def _predict_logits(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
         F_new = np.asarray(F_new, dtype=np.float64)
-        if not active_ids:
-            return np.full(F_new.shape[0], float(b), dtype=np.float64)
-        if include_confounders or not conf_set:
-            return F_new[:, active_ids] @ w + float(b)
-        keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
-        if not keep_p:
-            return np.full(F_new.shape[0], float(b), dtype=np.float64)
-        return F_new[:, [active_ids[j] for j in keep_p]] @ w[keep_p] + float(b)
+        out = np.full(F_new.shape[0], float(b), dtype=np.float64)
+        if active_ids:
+            if include_confounders or not conf_set:
+                out = out + F_new[:, active_ids] @ w
+            else:
+                keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+                if keep_p:
+                    out = out + F_new[:, [active_ids[j] for j in keep_p]] @ w[keep_p]
+        if active_rep_specs:
+            Z_new = (F_new - mu_orig[None, :]) / sd_orig[None, :]
+            if conf_ids:
+                Z_new[:, conf_ids] = 0.0
+            for sp, wi in zip(active_rep_specs, active_rep_weights):
+                out = out + float(wi) * _eval_rep_spec(sp, Z_new)
+        return out
 
     return dict(
         active_ids=active_ids,
@@ -1198,6 +1493,11 @@ def _layer_cake_fit_binary_backtrack(
         bias=float(b),
         confounder_ids=conf_ids,
         discovered_ids=[i for i in active_ids if i not in conf_set],
+        interaction_pairs=active_int_pairs,
+        interaction_weights=int_weights,
+        proposed_features=proposed_features,
+        support_ids=sorted(support_ids),
+        effective_dof=int(effective_dof),
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
         val_mode_used=val_mode_used,
@@ -1237,6 +1537,7 @@ def layer_cake_fit_binary(
     backtrack: bool = False,
     max_lookahead: int = 1,
     allow_interactions: bool = False,
+    propose_representations: bool = False,
     confounder_cols: Optional[Sequence[int]] = None,
     seed: int = 0,
 ) -> Dict[str, object]:
@@ -1301,12 +1602,12 @@ def layer_cake_fit_binary(
             threshold_mode, null_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
         )
 
-    if backtrack:
+    if backtrack or propose_representations:
         return _layer_cake_fit_binary_backtrack(
             F_tr, y_tr, F_va, y_va, rule_bits, max_layers, per_layer_k, max_corr,
             l2_reg, min_val_gain_bits, n_null, alpha, use_kraft_round_tax,
             threshold_mode, null_mode, val_mode_used, hypersphere_compress,
-            max_lookahead, confounder_cols, seed,
+            max_lookahead, allow_interactions, propose_representations, confounder_cols, seed,
         )
 
     conf_ids: List[int] = []
@@ -1330,9 +1631,9 @@ def layer_cake_fit_binary(
         lg_va0 = (F_va[:, active_ids] @ w + b) if active_ids else np.full(len(y_va), b0)
         best_va_bits = _nll_bits_binary(lg_va0, y_va)
     elif val_mode_used == "loo":
-        best_va_bits = _loo_bits_binary_logistic(F_tr, y_tr, active_ids, w, b, l2_reg)
+        best_va_bits = _loo_bits_binary_logistic(F_tr, y_tr, active_ids, w, b, l2_reg, unpenalized_prefix=n_conf)
     elif val_mode_used == "kfold":
-        best_va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, active_ids, l2_reg, seed=seed)
+        best_va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, active_ids, l2_reg, seed=seed, unpenalized_prefix=n_conf)
     else:
         best_va_bits = math.inf
 
@@ -1395,9 +1696,13 @@ def layer_cake_fit_binary(
                 lg_va_c = F_va[:, cand_ids] @ cand_w + cand_b
                 va_bits = _nll_bits_binary(lg_va_c, y_va)
             elif val_mode_used == "loo":
-                va_bits = _loo_bits_binary_logistic(F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg)
+                va_bits = _loo_bits_binary_logistic(
+                    F_tr, y_tr, cand_ids, cand_w, cand_b, l2_reg, unpenalized_prefix=n_conf,
+                )
             else:
-                va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, cand_ids, l2_reg, seed=seed + layer)
+                va_bits = _kfold_bits_binary_logistic(
+                    F_tr, y_tr, cand_ids, l2_reg, seed=seed + layer, unpenalized_prefix=n_conf,
+                )
             # Strict improvement gate:
             # at min_val_gain_bits == 0.0, require strict improvement (va_bits < best_va_bits);
             # at min_val_gain_bits > 0.0, require va_bits <= best_va_bits - min_val_gain_bits.
@@ -1420,9 +1725,10 @@ def layer_cake_fit_binary(
         ))
 
     n_hs_zeroed = 0
-    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2 and not conf_ids:
+    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
-            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+            val_mode_used=val_mode_used, protected_ids=conf_set, unpenalized_prefix=n_conf,
         )
 
     # Optional bounded pairwise interaction layers (recovers pure XOR & epistatic pairs in binary!)
@@ -1479,14 +1785,18 @@ def layer_cake_fit_binary(
                 if not new_p:
                     break
                 cand_aug = aug_ids + [M + pi for pi in new_p]
-                cw, cb = _solve_binary_logistic(F_tr_aug, y_tr, cand_aug, l2_reg=l2_reg)
+                cw, cb = _solve_binary_logistic(F_tr_aug, y_tr, cand_aug, l2_reg=l2_reg, unpenalized_prefix=n_conf)
                 va_i = math.inf
                 if val_mode_used == "holdout" and F_va_aug is not None and y_va is not None:
                     va_i = _nll_bits_binary(F_va_aug[:, cand_aug] @ cw + cb, y_va)
                 elif val_mode_used == "loo":
-                    va_i = _loo_bits_binary_logistic(F_tr_aug, y_tr, cand_aug, cw, cb, l2_reg)
+                    va_i = _loo_bits_binary_logistic(
+                        F_tr_aug, y_tr, cand_aug, cw, cb, l2_reg, unpenalized_prefix=n_conf,
+                    )
                 elif val_mode_used == "kfold":
-                    va_i = _kfold_bits_binary_logistic(F_tr_aug, y_tr, cand_aug, l2_reg, seed=seed + 521 * inter_l)
+                    va_i = _kfold_bits_binary_logistic(
+                        F_tr_aug, y_tr, cand_aug, l2_reg, seed=seed + 521 * inter_l, unpenalized_prefix=n_conf,
+                    )
                 if val_mode_used != "none" and va_i >= best_va_bits - max(min_val_gain_bits, 0.5):
                     break
                 aug_ids, w_aug, b = cand_aug, cw, cb
@@ -1553,6 +1863,7 @@ def _solve_multiclass_softmax(
     frozen_prefix: int = 0,
     prev_W: Optional[np.ndarray] = None,
     prev_b: Optional[np.ndarray] = None,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     N = len(y_tr)
     C = int(n_classes)
@@ -1566,6 +1877,9 @@ def _solve_multiclass_softmax(
         X = F_tr[:, active_ids]
         fit_bias = True
     K = X.shape[1]
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0 and frozen_prefix == 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
 
     def fg(params):
         if fit_bias:
@@ -1580,11 +1894,11 @@ def _solve_multiclass_softmax(
         sum_ex = np.sum(ex, axis=1, keepdims=True)
         p = ex / sum_ex
         lse = mx[:, 0] + np.log(sum_ex[:, 0])
-        loss = float(np.mean(lse - lg[ar, y_tr])) + 0.5 * l2_reg * float(np.sum(W * W))
+        loss = float(np.mean(lse - lg[ar, y_tr])) + 0.5 * float(np.sum(reg_vec[:, None] * (W * W)))
         diff = p
         diff[ar, y_tr] -= 1.0
         diff /= float(N)
-        gW = X.T @ diff + l2_reg * W
+        gW = X.T @ diff + reg_vec[:, None] * W
         if fit_bias:
             gb = np.sum(diff, axis=0)
             return loss, np.concatenate([gW.ravel(), gb])
@@ -1605,6 +1919,7 @@ def _loo_bits_multiclass_softmax(
     W: np.ndarray,
     b: np.ndarray,
     l2_reg: float,
+    unpenalized_prefix: int = 0,
 ) -> float:
     """Analytical 1-step Newton Hat-matrix LOO NLL (bits) for L2-regularized multiclass softmax."""
     N = len(y_tr)
@@ -1628,7 +1943,10 @@ def _loo_bits_multiclass_softmax(
     p = _softmax(lg)
     Y_oh = np.zeros((N, C), dtype=np.float64)
     Y_oh[np.arange(N), y_tr] = 1.0
-    reg_mat = np.diag([float(N) * float(l2_reg)] * K + [1e-6])
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
+    reg_mat = np.diag(list(float(N) * reg_vec) + [1e-6])
 
     lg_loo = lg.copy()
     for c in range(C):
@@ -1657,28 +1975,37 @@ def _hypersphere_compress_readout_multiclass(
     y_va: Optional[np.ndarray],
     alpha: float,
     val_mode_used: str = "none",
+    protected_ids: Optional[Set[int]] = None,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[List[int], np.ndarray, np.ndarray, int]:
-    """Post-Layer-Cake conformal hypersphere compression of multiclass readout weights W: (K, C)."""
-    if len(active_ids) < 2:
+    """Post-Layer-Cake conformal hypersphere compression of multiclass readout weights W: (K, C).
+    Never evicts columns in ``protected_ids``."""
+    prot = protected_ids or set()
+    disc_pos = [j for j, cid in enumerate(active_ids) if cid not in prot]
+    if len(disc_pos) < 2:
         return active_ids, W, b, 0
     X = F_tr[:, active_ids]
     N, K = X.shape
     C = int(n_classes)
     p = _softmax(X @ W + b[None, :])
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
     se_mat = np.zeros((K, C), dtype=np.float64)
     for c in range(C):
         vc = p[:, c] * (1.0 - p[:, c])
-        Hc = (X.T * vc[None, :]) @ X + (float(N) * l2_reg + 1e-6) * np.eye(K)
+        Hc = (X.T * vc[None, :]) @ X + np.diag(float(N) * reg_vec + 1e-6)
         try:
             se_mat[:, c] = np.sqrt(np.maximum(np.diag(np.linalg.inv(Hc)), 1e-12))
         except np.linalg.LinAlgError:
             return active_ids, W, b, 0
-    comp = compress_feature_hypersphere(W, se=se_mat, alpha=alpha, mode="l1_soft")
+    comp = compress_feature_hypersphere(W[disc_pos], se=se_mat[disc_pos], alpha=alpha, mode="l1_soft")
     n_zeroed = int(comp["n_zeroed"])
     if n_zeroed == 0:
         return active_ids, W, b, 0
-    W_cand = comp["compressed"]
-    keep_rows = [j for j in range(K) if np.any(np.abs(W_cand[j]) > 0.0)]
+    W_cand = W.copy()
+    W_cand[disc_pos] = comp["compressed"]
+    keep_rows = [j for j in range(K) if (active_ids[j] in prot) or np.any(np.abs(W_cand[j]) > 0.0)]
     if not keep_rows:
         return active_ids, W, b, 0
     cand_ids = [active_ids[j] for j in keep_rows]
@@ -1691,8 +2018,12 @@ def _hypersphere_compress_readout_multiclass(
         if new_bits > orig_bits + 1.5 * float(n_zeroed):
             return active_ids, W, b, 0
     elif val_mode_used == "loo":
-        orig_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, active_ids, W, b, l2_reg)
-        new_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, cand_ids, W_new, b, l2_reg)
+        orig_bits = _loo_bits_multiclass_softmax(
+            F_tr, y_tr, C, active_ids, W, b, l2_reg, unpenalized_prefix=unpenalized_prefix,
+        )
+        new_bits = _loo_bits_multiclass_softmax(
+            F_tr, y_tr, C, cand_ids, W_new, b, l2_reg, unpenalized_prefix=unpenalized_prefix,
+        )
         if new_bits > orig_bits + 1.5 * float(n_zeroed):
             return active_ids, W, b, 0
     return cand_ids, W_new, b, n_zeroed
@@ -1758,10 +2089,13 @@ def layer_cake_fit_multiclass(
             if 0 <= ci < M and ci not in conf_ids:
                 conf_ids.append(ci)
     conf_set = set(conf_ids)
+    n_conf = len(conf_ids)
 
     active_ids: List[int] = list(conf_ids)
     if active_ids:
-        W, b = _solve_multiclass_softmax(F_tr, y_tr, C, active_ids, l2_reg=l2_reg)
+        W, b = _solve_multiclass_softmax(
+            F_tr, y_tr, C, active_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+        )
         lg_tr = F_tr[:, active_ids] @ W + b[None, :]
     else:
         W = np.zeros((0, C), dtype=np.float64)
@@ -1773,7 +2107,9 @@ def layer_cake_fit_multiclass(
         lg_va0 = (F_va[:, active_ids] @ W + b[None, :]) if active_ids else np.broadcast_to(b[None, :], (len(yv_i), C))
         best_va_bits = _nll_bits_multiclass(lg_va0, yv_i)
     elif val_mode_used == "loo":
-        best_va_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, active_ids, W, b, l2_reg)
+        best_va_bits = _loo_bits_multiclass_softmax(
+            F_tr, y_tr, C, active_ids, W, b, l2_reg, unpenalized_prefix=n_conf,
+        )
     else:
         best_va_bits = math.inf
 
@@ -1816,6 +2152,7 @@ def layer_cake_fit_multiclass(
             frozen_prefix=(0 if joint_solve else prev_n),
             prev_W=(None if joint_solve else W),
             prev_b=(None if joint_solve else b),
+            unpenalized_prefix=(n_conf if joint_solve else 0),
         )
 
         n_pruned = 0
@@ -1825,7 +2162,9 @@ def layer_cake_fit_multiclass(
             n_pruned = len(cand_ids) - len(keep)
             if n_pruned > 0 and keep:
                 cand_ids = [cand_ids[j] for j in keep]
-                cand_W, cand_b = _solve_multiclass_softmax(F_tr, y_tr, C, cand_ids, l2_reg=l2_reg)
+                cand_W, cand_b = _solve_multiclass_softmax(
+                    F_tr, y_tr, C, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+                )
 
         va_bits = math.inf
         if val_mode_used != "none":
@@ -1833,7 +2172,9 @@ def layer_cake_fit_multiclass(
                 lg_va_c = F_va[:, cand_ids] @ cand_W + cand_b[None, :]
                 va_bits = _nll_bits_multiclass(lg_va_c, np.asarray(y_va, dtype=np.int64))
             else:
-                va_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, cand_ids, cand_W, cand_b, l2_reg)
+                va_bits = _loo_bits_multiclass_softmax(
+                    F_tr, y_tr, C, cand_ids, cand_W, cand_b, l2_reg, unpenalized_prefix=n_conf,
+                )
             no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
             if no_gain:
                 stop_reason = f"val_sampling_floor_at_layer_{layer}"
@@ -1853,10 +2194,23 @@ def layer_cake_fit_multiclass(
         ))
 
     n_hs_zeroed = 0
-    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2 and not conf_ids:
+    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2:
         active_ids, W, b, n_hs_zeroed = _hypersphere_compress_readout_multiclass(
-            F_tr, y_tr, C, active_ids, W, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
+            F_tr, y_tr, C, active_ids, W, b, l2_reg, F_va, y_va, alpha,
+            val_mode_used=val_mode_used, protected_ids=conf_set, unpenalized_prefix=n_conf,
         )
+
+    def _predict_logits_multiclass(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
+        Fn = np.asarray(F_new, dtype=np.float64)
+        out_lg = np.broadcast_to(b[None, :], (Fn.shape[0], C)).copy()
+        if active_ids:
+            if include_confounders or not conf_set:
+                out_lg = out_lg + Fn[:, active_ids] @ W
+            else:
+                keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+                if keep_p:
+                    out_lg = out_lg + Fn[:, [active_ids[j] for j in keep_p]] @ W[keep_p]
+        return out_lg
 
     return dict(
         active_ids=active_ids,
@@ -1864,6 +2218,7 @@ def layer_cake_fit_multiclass(
         bias=b,
         confounder_ids=conf_ids,
         discovered_ids=[i for i in active_ids if i not in conf_set],
+        predict_logits=_predict_logits_multiclass,
         n_classes=C,
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
@@ -1972,6 +2327,7 @@ def _solve_gaussian_ridge(
     frozen_prefix: int = 0,
     prev_w: Optional[np.ndarray] = None,
     prev_b: float = 0.0,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[np.ndarray, float]:
     N = len(y_tr)
     if frozen_prefix > 0 and prev_w is not None:
@@ -1989,13 +2345,20 @@ def _solve_gaussian_ridge(
     y_mu = float(np.mean(y_tr))
     Xc = X - x_mu
     yc = y_tr - y_mu
-    lam = float(N) * float(l2_reg)
-    if K > N and lam > 1e-12:
-        G = (Xc @ Xc.T) + lam * np.eye(N, dtype=np.float64)
-        w = Xc.T @ np.linalg.solve(G, yc)
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
+    lam_vec = float(N) * reg_vec
+    if K > N and float(np.min(lam_vec)) > 1e-12:
+        inv_lam = 1.0 / lam_vec
+        G = (Xc * inv_lam[None, :]) @ Xc.T + np.eye(N, dtype=np.float64)
+        w = inv_lam * (Xc.T @ np.linalg.solve(G, yc))
     else:
-        A = (Xc.T @ Xc) + lam * np.eye(K, dtype=np.float64)
-        w = np.linalg.solve(A, Xc.T @ yc)
+        A = (Xc.T @ Xc) + np.diag(lam_vec)
+        try:
+            w = np.linalg.solve(A, Xc.T @ yc)
+        except np.linalg.LinAlgError:
+            w = np.linalg.pinv(A) @ (Xc.T @ yc)
     b = y_mu - float(np.dot(x_mu, w))
     return w, float(b)
 
@@ -2010,12 +2373,13 @@ def _eval_val_gaussian(
     b: float,
     l2_reg: float,
     val_mode_used: str,
+    unpenalized_prefix: int = 0,
 ) -> float:
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
         pred = np.full(len(y_va), float(b), dtype=np.float64) if not ids else (F_va[:, ids] @ w + float(b))
         return _nll_bits_gaussian(pred, y_va)
     if val_mode_used == "loo":
-        return _loo_bits_gaussian_ridge(F_tr, y_tr, ids, l2_reg)
+        return _loo_bits_gaussian_ridge(F_tr, y_tr, ids, l2_reg, unpenalized_prefix=unpenalized_prefix)
     return math.inf
 
 
@@ -2126,7 +2490,9 @@ def _eval_rep_spec(spec: Dict[str, object], Z: np.ndarray) -> np.ndarray:
     if kind == "pc_resid":
         j = int(spec["feat"])
         Vr = spec["Vr"]
-        return Z[:, j] - (Z @ Vr) @ Vr[j]
+        val = Z[:, j] - (Z @ Vr) @ Vr[j]
+        sc = float(spec.get("scale", 1.0))
+        return val * sc if sc != 1.0 else val
     if kind == "quad_diag":
         return Z[:, int(spec["feat"])] ** 2
     if kind == "radial_norm":
@@ -2435,6 +2801,7 @@ def _layer_cake_fit_gaussian_backtrack(
     allow_interactions: bool,
     propose_representations: bool,
     consolidate: bool,
+    confounder_cols: Optional[Sequence[int]],
     seed: int,
 ) -> Dict[str, object]:
     """Selective structural backtracking + optional representation proposal for Gaussian regression.
@@ -2468,11 +2835,24 @@ def _layer_cake_fit_gaussian_backtrack(
         F_va = np.asarray(F_va, dtype=np.float64)
         y_va = np.asarray(y_va, dtype=np.float64)
 
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M_orig and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
+    n_conf = len(conf_ids)
+
     mu_orig = np.mean(F_tr, axis=0)
     sd_raw = np.std(F_tr, axis=0)
     sd_orig = np.where(sd_raw > 1e-8, sd_raw, 1.0)
     Z_tr = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
     Z_va = (F_va - mu_orig[None, :]) / sd_orig[None, :] if has_va else None
+    if conf_ids:
+        Z_tr[:, conf_ids] = 0.0
+        if Z_va is not None:
+            Z_va[:, conf_ids] = 0.0
 
     F_tr_aug = F_tr.copy()
     F_va_aug = F_va.copy() if has_va else None
@@ -2483,11 +2863,20 @@ def _layer_cake_fit_gaussian_backtrack(
     used_rep_keys: Set[str] = set()
 
     b0 = float(np.mean(y_tr))
-    active_aug_ids: List[int] = []
-    w_aug = np.zeros(0, dtype=np.float64)
-    b = b0
-    pred_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, [], w_aug, b0, l2_reg, val_mode_used)
+    active_aug_ids: List[int] = list(conf_ids)
+    if active_aug_ids:
+        w_aug, b = _solve_gaussian_ridge(
+            F_tr_aug, y_tr, active_aug_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+        )
+        pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+    else:
+        w_aug = np.zeros(0, dtype=np.float64)
+        b = b0
+        pred_tr = np.full(N_tr, b0, dtype=np.float64)
+    best_va_bits = _eval_val_gaussian(
+        F_tr_aug, y_tr, F_va_aug, y_va, active_aug_ids, w_aug, b, l2_reg, val_mode_used,
+        unpenalized_prefix=n_conf,
+    )
 
     n_solves = 0
     n_screens = 0
@@ -2505,11 +2894,13 @@ def _layer_cake_fit_gaussian_backtrack(
         nonlocal n_solves
         if not ids:
             return np.zeros(0, dtype=np.float64), b0, _eval_val_gaussian(
-                F_tr_aug, y_tr, F_va_aug, y_va, [], np.zeros(0, dtype=np.float64), b0, l2_reg, val_mode_used
+                F_tr_aug, y_tr, F_va_aug, y_va, [], np.zeros(0, dtype=np.float64), b0, l2_reg, val_mode_used,
             )
         n_solves += 1
-        wi, bi = _solve_gaussian_ridge(F_tr_aug, y_tr, ids, l2_reg=l2_reg)
-        vi = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, ids, wi, bi, l2_reg, val_mode_used)
+        wi, bi = _solve_gaussian_ridge(F_tr_aug, y_tr, ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        vi = _eval_val_gaussian(
+            F_tr_aug, y_tr, F_va_aug, y_va, ids, wi, bi, l2_reg, val_mode_used, unpenalized_prefix=n_conf,
+        )
         return wi, bi, vi
 
     def _backward_drop_pass(ids: List[int], wi: np.ndarray, bi: float, vi: float):
@@ -2554,7 +2945,7 @@ def _layer_cake_fit_gaussian_backtrack(
                 val_suspect = [int(j) for j in np.argsort(-drop_gain_1st) if drop_gain_1st[j] > 0.0][:6]
 
             weak_t = [int(j) for j in np.argsort(t_stats) if t_stats[j] < 2.0][:6]
-            cand_pos = list(dict.fromkeys(val_suspect + weak_t))[:8]
+            cand_pos = [j for j in dict.fromkeys(val_suspect + weak_t) if cur_ids[j] not in conf_set][:8]
             if not cand_pos:
                 break
             adapt_tax = math.log2(float(len(cand_pos) + 1))
@@ -2632,7 +3023,12 @@ def _layer_cake_fit_gaussian_backtrack(
             supp_k = [int(j) for j in np.where(np.abs(vk) >= 1.5 / math.sqrt(float(M_orig)))[0]]
             pool_specs.append(dict(kind="pc_factor", vec=vk, support=supp_k, key=f"pc_factor:{k}"))
         for j in range(M_orig):
+            if j in conf_set:
+                continue
             pool_specs.append(dict(kind="pc_resid", feat=j, Vr=Vr_cached, key=f"pc_resid:{j}"))
+        if conf_set:
+            non_conf_idx = [j for j in range(M_orig) if j not in conf_set]
+            pool_tr = np.column_stack([pc_tr, res_tr[:, non_conf_idx]]) if non_conf_idx else pc_tr
         ban_pool = {idx for idx, sp in enumerate(pool_specs) if sp["key"] in used_rep_keys}
         n_screens += 1
         scr_pc = cmi_screen_gaussian(
@@ -2658,8 +3054,10 @@ def _layer_cake_fit_gaussian_backtrack(
         F_va_cand = np.column_stack([F_va_aug] + new_va_cols) if (has_va and F_va_aug is not None and new_va_cols is not None) else None
         cand_ids = active_aug_ids + list(range(start_col, start_col + len(pick_pc)))
         n_solves += 1
-        cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg)
-        cv = _eval_val_gaussian(F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+        cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        cv = _eval_val_gaussian(
+            F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used, unpenalized_prefix=n_conf,
+        )
         if val_mode_used == "none" or cv < best_va_bits - 2.0:
             F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
             if rule_bits_aug is not None:
@@ -2803,8 +3201,10 @@ def _layer_cake_fit_gaussian_backtrack(
                     F_va_c = np.column_stack([F_va_aug, col_va]) if (has_va and F_va_aug is not None and col_va is not None) else None
                     cand_ids = active_aug_ids + [new_id]
                     n_solves += 1
-                    cw, cb = _solve_gaussian_ridge(F_tr_c, y_tr, cand_ids, l2_reg=l2_reg)
-                    cv = _eval_val_gaussian(F_tr_c, y_tr, F_va_c, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+                    cw, cb = _solve_gaussian_ridge(F_tr_c, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+                    cv = _eval_val_gaussian(
+                        F_tr_c, y_tr, F_va_c, y_va, cand_ids, cw, cb, l2_reg, val_mode_used, unpenalized_prefix=n_conf,
+                    )
                     tax = base_tax + dof_slope * float(_rep_spec_dof(sp))
                     gain = (best_va_bits - cv) - tax if val_mode_used != "none" else 1.0
                     if gain > best_gain:
@@ -2843,8 +3243,10 @@ def _layer_cake_fit_gaussian_backtrack(
                 )
                 cand_ids = active_aug_ids + [new_col_id]
                 n_solves += 1
-                cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg)
-                cv = _eval_val_gaussian(F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+                cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+                cv = _eval_val_gaussian(
+                    F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used, unpenalized_prefix=n_conf,
+                )
                 if val_mode_used == "none" or cv < best_va_bits - 2.5:
                     F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
                     if rule_bits_aug is not None:
@@ -2892,13 +3294,14 @@ def _layer_cake_fit_gaussian_backtrack(
         vis = [False] * K_a
         cand_groups: List[List[int]] = []
         for i in range(K_a):
-            if vis[i]:
+            if vis[i] or active_aug_ids[i] in conf_set:
                 continue
             grp = [i]
             vis[i] = True
             for j in range(i + 1, K_a):
                 if (
                     not vis[j]
+                    and active_aug_ids[j] not in conf_set
                     and (eff_w[i] * eff_w[j] > 0)
                     and all(C_act[m, j] >= 0.45 for m in grp)
                 ):
@@ -2916,7 +3319,9 @@ def _layer_cake_fit_gaussian_backtrack(
                 Z_cols.append(np.mean(Xn[:, g], axis=1))
             Z_tr_tie = np.column_stack(Z_cols)
             n_solves += 1
-            zw, _ = _solve_gaussian_ridge(Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg=l2_reg)
+            zw, _ = _solve_gaussian_ridge(
+                Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg=l2_reg, unpenalized_prefix=n_conf,
+            )
             w_tied = np.zeros(K_a, dtype=np.float64)
             for pos, k in enumerate(free_idx):
                 w_tied[k] = zw[pos]
@@ -2926,9 +3331,14 @@ def _layer_cake_fit_gaussian_backtrack(
                     w_tied[k] = w_proto / sd_a[k]
             b_tied = float(np.mean(y_tr) - np.dot(np.mean(X_act, axis=0), w_tied))
             if val_mode_used == "loo":
-                v_tied = _loo_bits_gaussian_ridge(Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg)
+                v_tied = _loo_bits_gaussian_ridge(
+                    Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg, unpenalized_prefix=n_conf,
+                )
             else:
-                v_tied = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, active_aug_ids, w_tied, b_tied, l2_reg, val_mode_used)
+                v_tied = _eval_val_gaussian(
+                    F_tr_aug, y_tr, F_va_aug, y_va, active_aug_ids, w_tied, b_tied, l2_reg, val_mode_used,
+                    unpenalized_prefix=n_conf,
+                )
             if v_tied < best_va_bits:
                 w_aug, b, best_va_bits = w_tied, b_tied, v_tied
                 accepted_pos_groups = trial_groups
@@ -2942,7 +3352,8 @@ def _layer_cake_fit_gaussian_backtrack(
     n_hs_zeroed = 0
     if hypersphere_compress and not accepted_pos_groups and not rep_specs and len(active_aug_ids) >= 2:
         active_aug_ids, w_aug, b, n_hs_zeroed = _hypersphere_compress_readout_gaussian(
-            F_tr_aug, y_tr, active_aug_ids, w_aug, b, l2_reg, F_va_aug, y_va, alpha, val_mode_used=val_mode_used,
+            F_tr_aug, y_tr, active_aug_ids, w_aug, b, l2_reg, F_va_aug, y_va, alpha,
+            val_mode_used=val_mode_used, protected_ids=conf_set, unpenalized_prefix=n_conf,
         )
 
     # Separate linear features and proposed/interaction features so len(weights) == len(active_ids) ALWAYS!
@@ -2977,13 +3388,20 @@ def _layer_cake_fit_gaussian_backtrack(
     tied_savings = sum(len(g) - 1 for g in accepted_pos_groups)
     effective_dof = max(0, len(active_ids) - tied_savings) + sum(_rep_spec_dof(sp) for sp in active_rep_specs)
 
-    def _predict(F_new: np.ndarray) -> np.ndarray:
+    def _predict(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
         F_new = np.asarray(F_new, dtype=np.float64)
         out = np.full(F_new.shape[0], float(b), dtype=np.float64)
         if active_ids:
-            out = out + F_new[:, active_ids] @ weights
+            if include_confounders or not conf_set:
+                out = out + F_new[:, active_ids] @ weights
+            else:
+                keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+                if keep_p:
+                    out = out + F_new[:, [active_ids[j] for j in keep_p]] @ weights[keep_p]
         if active_rep_specs:
             Z_new = (F_new - mu_orig[None, :]) / sd_orig[None, :]
+            if conf_ids:
+                Z_new[:, conf_ids] = 0.0
             for sp, wi in zip(active_rep_specs, active_rep_weights):
                 out = out + float(wi) * _eval_rep_spec(sp, Z_new)
         return out
@@ -2992,6 +3410,8 @@ def _layer_cake_fit_gaussian_backtrack(
         active_ids=active_ids,
         weights=weights,
         bias=float(b),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in active_ids if i not in conf_set],
         interaction_pairs=active_int_pairs,
         interaction_weights=int_weights,
         proposed_features=proposed_features,
@@ -3036,6 +3456,7 @@ def layer_cake_fit_gaussian(
     allow_interactions: bool = False,
     propose_representations: bool = False,
     consolidate: bool = True,
+    confounder_cols: Optional[Sequence[int]] = None,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Clean Layer-Cake CMI peeling for continuous Gaussian regression.
@@ -3113,17 +3534,37 @@ def layer_cake_fit_gaussian(
             F_tr, y_tr, F_va, y_va, rule_bits, max_layers, per_layer_k, max_corr,
             l2_reg, min_val_gain_bits, use_kraft_round_tax, threshold_mode,
             val_mode_used, n_null, alpha, hypersphere_compress,
-            allow_interactions, propose_representations, consolidate, seed,
+            allow_interactions, propose_representations, consolidate, confounder_cols, seed,
         )
 
-    active_ids: List[int] = []
-    w = np.zeros(0, dtype=np.float64)
-    b = b0
-    pred_tr = np.full(N_tr, b0, dtype=np.float64)
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
+    n_conf = len(conf_ids)
+
+    active_ids: List[int] = list(conf_ids)
+    if active_ids:
+        w, b = _solve_gaussian_ridge(
+            F_tr, y_tr, active_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+        )
+        pred_tr = F_tr[:, active_ids] @ w + b
+    else:
+        w = np.zeros(0, dtype=np.float64)
+        b = b0
+        pred_tr = np.full(N_tr, b0, dtype=np.float64)
     if val_mode_used == "holdout":
-        best_va_bits = _nll_bits_gaussian(np.full(len(y_va), b0), np.asarray(y_va, dtype=np.float64))
+        pred_va0 = (
+            np.asarray(F_va, dtype=np.float64)[:, active_ids] @ w + b
+            if active_ids
+            else np.full(len(y_va), b0)
+        )
+        best_va_bits = _nll_bits_gaussian(pred_va0, np.asarray(y_va, dtype=np.float64))
     elif val_mode_used == "loo":
-        best_va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, [], l2_reg)
+        best_va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, active_ids, l2_reg, unpenalized_prefix=n_conf)
     else:
         best_va_bits = math.inf
 
@@ -3166,18 +3607,24 @@ def layer_cake_fit_gaussian(
             frozen_prefix=(0 if joint_solve else prev_n),
             prev_w=(None if joint_solve else w),
             prev_b=b,
+            unpenalized_prefix=(n_conf if joint_solve else 0),
         )
 
         n_pruned = 0
-        if joint_solve and prune_tol > 0.0 and len(cand_ids) > per_layer_k:
+        if joint_solve and prune_tol > 0.0 and len(cand_ids) > max(per_layer_k, n_conf + 1):
             col_sd = np.std(F_tr[:, cand_ids], axis=0)
             eff_w = np.abs(cand_w) * np.where(col_sd > 1e-8, col_sd, 1.0)
             y_sd = max(float(np.std(y_tr)), 1e-8)
-            keep = [j for j in range(len(cand_ids)) if eff_w[j] >= prune_tol * y_sd]
+            keep = [
+                j for j in range(len(cand_ids))
+                if (cand_ids[j] in conf_set) or (eff_w[j] >= prune_tol * y_sd)
+            ]
             n_pruned = len(cand_ids) - len(keep)
             if n_pruned > 0 and keep:
                 cand_ids = [cand_ids[j] for j in keep]
-                cand_w, cand_b = _solve_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+                cand_w, cand_b = _solve_gaussian_ridge(
+                    F_tr, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+                )
 
         va_bits = math.inf
         if val_mode_used != "none":
@@ -3185,7 +3632,7 @@ def layer_cake_fit_gaussian(
                 pred_va_c = np.asarray(F_va, dtype=np.float64)[:, cand_ids] @ cand_w + cand_b
                 va_bits = _nll_bits_gaussian(pred_va_c, np.asarray(y_va, dtype=np.float64))
             else:
-                va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg)
+                va_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, cand_ids, l2_reg, unpenalized_prefix=n_conf)
             no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
             if no_gain:
                 stop_reason = f"val_sampling_floor_at_layer_{layer}"
@@ -3207,13 +3654,28 @@ def layer_cake_fit_gaussian(
     n_hs_zeroed = 0
     if hypersphere_compress and joint_solve and len(active_ids) >= 2:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_gaussian(
-            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
+            F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha,
+            val_mode_used=val_mode_used, protected_ids=conf_set, unpenalized_prefix=n_conf,
         )
+
+    def _predict_gaussian(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
+        Fn = np.asarray(F_new, dtype=np.float64)
+        if not active_ids:
+            return np.full(Fn.shape[0], float(b), dtype=np.float64)
+        if include_confounders or not conf_set:
+            return Fn[:, active_ids] @ w + float(b)
+        keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+        if not keep_p:
+            return np.full(Fn.shape[0], float(b), dtype=np.float64)
+        return Fn[:, [active_ids[j] for j in keep_p]] @ w[keep_p] + float(b)
 
     return dict(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in active_ids if i not in conf_set],
+        predict=_predict_gaussian,
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
         val_mode_used=val_mode_used,

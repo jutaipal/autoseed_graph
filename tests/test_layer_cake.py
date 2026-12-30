@@ -875,6 +875,188 @@ def test_multiclass_loo_and_hypersphere_compress():
     assert "n_hypersphere_zeroed" in res
 
 
+def test_gaussian_confounder_cols_parity_forward_and_backtrack():
+    """Verify `confounder_cols` parity on `layer_cake_fit_gaussian` across forward,
+    `backtrack=True`, and `propose_representations=True`, plus weighted Woodbury dual LOO."""
+    from autoseed_graph.layer_cake import _loo_bits_gaussian_ridge
+
+    # 1. Exact numerical equivalence: weighted Woodbury dual (K > N) vs primal LOO with unpenalized_prefix
+    rng_w = np.random.default_rng(17001)
+    N_w, K_w = 18, 28
+    X_w = rng_w.standard_normal((N_w, K_w))
+    y_w = 3.0 * X_w[:, 0] - 2.0 * X_w[:, 1] + 0.5 * X_w[:, 2] + 0.2 * rng_w.standard_normal(N_w)
+    loo_dual = _loo_bits_gaussian_ridge(X_w, y_w, list(range(K_w)), l2_reg=0.1, unpenalized_prefix=2)
+    # Direct primal reference
+    Xc = X_w - np.mean(X_w, axis=0)
+    yc = y_w - float(np.mean(y_w))
+    reg_v = np.full(K_w, 0.1, dtype=np.float64)
+    reg_v[:2] = 1e-4
+    A = Xc.T @ Xc + np.diag(float(N_w) * reg_v)
+    w_p = np.linalg.solve(A, Xc.T @ yc)
+    Z_p = np.linalg.solve(A, Xc.T)
+    h_p = np.clip((1.0 / N_w) + np.sum(Xc * Z_p.T, axis=1), 0.0, 1.0 - 1e-4)
+    r_loo = (yc - Xc @ w_p) / (1.0 - h_p)
+    loo_primal = 0.5 * float(N_w) * np.log2(max(float(np.mean(r_loo * r_loo)), 1e-12))
+    assert abs(loo_dual - loo_primal) < 1e-8, f"Weighted Woodbury LOO mismatch: {loo_dual} vs {loo_primal}"
+
+    # 2. Domain-confounded Gaussian unseen-domain rescue (forward, backtrack, propose_representations)
+    def _r2(y, yhat):
+        return 1.0 - float(np.sum((y - yhat) ** 2)) / max(float(np.sum((y - np.mean(y)) ** 2)), 1e-12)
+
+    rng = np.random.default_rng(17002)
+    n_per = 80
+    dom_tr = np.repeat(np.arange(4), n_per)
+    N_tr = len(dom_tr)
+    M_feat = 14
+    F_tr = rng.standard_normal((N_tr, M_feat + 4))
+    F_tr[:, M_feat:] = 0.0
+    for d in range(4):
+        F_tr[dom_tr == d, M_feat + d] = 1.0
+    dom_offsets = np.array([8.0, -7.0, 0.0, 0.0])
+    # Formatting shortcuts (2, 3) strongly correlate with extreme-offset domains 0 & 1
+    F_tr[:, 2] += 3.2 * (dom_tr == 0).astype(np.float64) - 3.2 * (dom_tr == 1).astype(np.float64)
+    F_tr[:, 3] += -2.8 * (dom_tr == 0).astype(np.float64) + 2.8 * (dom_tr == 1).astype(np.float64)
+    y_tr = dom_offsets[dom_tr] + 2.0 * F_tr[:, 0] - 1.6 * F_tr[:, 1] + 0.35 * rng.standard_normal(N_tr)
+
+    # Unseen test domain: zero domain offset, INVERTED formatting shortcuts (2, 3)!
+    N_te = 200
+    F_te = rng.standard_normal((N_te, M_feat + 4))
+    F_te[:, M_feat:] = 0.0
+    y_te = 2.0 * F_te[:, 0] - 1.6 * F_te[:, 1] + 0.35 * rng.standard_normal(N_te)
+    F_te[:, 2] += -2.2 * y_te
+    F_te[:, 3] += 2.2 * y_te
+
+    m_naive = ag.layer_cake_fit_gaussian(F_tr[:, :M_feat], y_tr, max_layers=4, n_null=39, seed=1)
+    r2_naive = _r2(y_te, m_naive["predict"](F_te[:, :M_feat]))
+    assert r2_naive < 0.0, f"Expected naive domain-confounded Gaussian model to fail (<0.0), got {r2_naive:.3f}"
+
+    conf_cols = list(range(M_feat, M_feat + 4))
+    for bt, prop in ((False, False), (True, False), (True, True)):
+        m_fix = ag.layer_cake_fit_gaussian(
+            F_tr, y_tr, confounder_cols=conf_cols, backtrack=bt, propose_representations=prop,
+            hypersphere_compress=True, max_layers=4, n_null=39, seed=1,
+        )
+        assert m_fix["confounder_ids"] == conf_cols
+        assert set(conf_cols).issubset(set(m_fix["active_ids"])), (
+            f"(bt={bt}, prop={prop}) evicted protected confounders: {m_fix['active_ids']}"
+        )
+        assert {0, 1}.issubset(set(m_fix["discovered_ids"])), (
+            f"(bt={bt}, prop={prop}) missed invariant features: {m_fix['discovered_ids']}"
+        )
+        assert 2 not in m_fix["discovered_ids"] and 3 not in m_fix["discovered_ids"], (
+            f"(bt={bt}, prop={prop}) leaked domain shortcuts: {m_fix['discovered_ids']}"
+        )
+        # Verify include_confounders=True absorbs the +8 / -7 domain offsets accurately (1e-4 L2 floor)
+        r2_tr = _r2(y_tr, m_fix["predict"](F_tr, include_confounders=True))
+        assert r2_tr > 0.98, f"(bt={bt}, prop={prop}) poor confounder absorption: R2_tr={r2_tr:.3f}"
+        # Verify include_confounders=False rescues unseen-domain generalization
+        r2_te = _r2(y_te, m_fix["predict"](F_te, include_confounders=False))
+        assert r2_te > 0.88, f"(bt={bt}, prop={prop}) expected unseen-domain R2 > 0.88, got {r2_te:.3f}"
+
+
+def test_binary_propose_representations_parity_and_backward_compat():
+    """Verify `propose_representations=True` parity on `layer_cake_fit_binary`:
+    1. Multi-confounder linear suppressor (unsupervised Marchenko-Pastur spiked PC basis);
+    2. Pure 2-XOR (`bilinear_pair`) and isotropic radial energy (`radial_energy`) via spectral Hessian;
+    3. Backward-compatible `allow_interactions=True` with `backtrack=True, propose_representations=False`;
+    4. Pure-null FWER control in holdout (N=240) and small-N LOO (N=60)."""
+    # 1. Binary H1: 3-way linear suppressor hidden behind r=2 spiked confounders
+    rng = np.random.default_rng(18001)
+    L = rng.standard_normal((28, 2)) * 1.8
+    def _mk_bin_h1(N):
+        E = rng.standard_normal((N, 28)) * 0.45
+        F = rng.standard_normal((N, 2)) @ L.T + E
+        lg = 3.2 * (E[:, 1] - E[:, 2] + E[:, 3])
+        y = (rng.random(N) < 1.0 / (1.0 + np.exp(-lg))).astype(np.float64)
+        return F, y
+    F_tr, y_tr = _mk_bin_h1(450); F_va, y_va = _mk_bin_h1(180); F_te, y_te = _mk_bin_h1(300)
+    m_h1 = ag.layer_cake_fit_binary(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=1)
+    p_h1 = 1.0 / (1.0 + np.exp(-np.clip(m_h1["predict_logits"](F_te), -30, 30)))
+    assert float(np.mean((p_h1 >= 0.5) == y_te)) > 0.72, f"Binary H1 accuracy too low: {np.mean((p_h1 >= 0.5) == y_te):.3f}"
+    assert any(pf["kind"] in ("pc_resid", "pc_factor") for pf in m_h1["proposed_features"])
+
+    # 2. Binary XOR (bilinear_pair via spectral Hessian)
+    rng = np.random.default_rng(18002)
+    def _mk_bin_xor(N):
+        F = rng.standard_normal((N, 14))
+        lg = 1.2 * F[:, 0] + 2.6 * (F[:, 2] * F[:, 5])
+        y = (rng.random(N) < 1.0 / (1.0 + np.exp(-lg))).astype(np.float64)
+        return F, y
+    F_tr, y_tr = _mk_bin_xor(550); F_va, y_va = _mk_bin_xor(200); F_te, y_te = _mk_bin_xor(300)
+    m_xor = ag.layer_cake_fit_binary(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=2)
+    assert (2, 5) in m_xor["interaction_pairs"] or (5, 2) in m_xor["interaction_pairs"], (
+        f"Binary propose_representations missed XOR (2, 5): {m_xor['proposed_features']}"
+    )
+    p_xor = 1.0 / (1.0 + np.exp(-np.clip(m_xor["predict_logits"](F_te), -30, 30)))
+    assert float(np.mean((p_xor >= 0.5) == y_te)) >= 0.76
+
+    # Backward compatibility: allow_interactions=True with backtrack=True, propose_representations=False
+    m_bt_int = ag.layer_cake_fit_binary(
+        F_tr, y_tr, F_va, y_va, backtrack=True, allow_interactions=True, propose_representations=False, seed=2,
+    )
+    assert (2, 5) in m_bt_int["interaction_pairs"] or (5, 2) in m_bt_int["interaction_pairs"]
+
+    # 3. Binary radial energy shell ||x_S||_2^2 - 4 (zero marginal linear signal!)
+    rng = np.random.default_rng(18003)
+    S_rad = [1, 4, 7, 10]
+    def _mk_bin_rad(N):
+        F = rng.standard_normal((N, 18))
+        lg = 1.4 * (np.sum(F[:, S_rad] ** 2, axis=1) - 4.0)
+        y = (rng.random(N) < 1.0 / (1.0 + np.exp(-lg))).astype(np.float64)
+        return F, y
+    F_tr, y_tr = _mk_bin_rad(550); F_va, y_va = _mk_bin_rad(200); F_te, y_te = _mk_bin_rad(300)
+    m_rad = ag.layer_cake_fit_binary(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=3)
+    assert len(m_rad["proposed_features"]) >= 1
+    p_rad = 1.0 / (1.0 + np.exp(-np.clip(m_rad["predict_logits"](F_te), -30, 30)))
+    assert float(np.mean((p_rad >= 0.5) == y_te)) > 0.75
+
+    # 4. Pure-null FWER control for binary propose_representations=True (holdout & small-N LOO, 25 seeds)
+    fp_ho, fp_loo = 0, 0
+    for s in range(25):
+        rn = np.random.default_rng(18500 + s)
+        out_ho = ag.layer_cake_fit_binary(
+            rn.standard_normal((220, 20)), rn.integers(0, 2, size=220).astype(np.float64),
+            rn.standard_normal((110, 20)), rn.integers(0, 2, size=110).astype(np.float64),
+            propose_representations=True, seed=s,
+        )
+        if out_ho["active_ids"] or out_ho["proposed_features"]:
+            fp_ho += 1
+        out_loo = ag.layer_cake_fit_binary(
+            rn.standard_normal((60, 20)), rn.integers(0, 2, size=60).astype(np.float64),
+            propose_representations=True, seed=s,
+        )
+        if out_loo["active_ids"] or out_loo["proposed_features"]:
+            fp_loo += 1
+    assert fp_ho <= 2, f"Binary propose_representations holdout FWER drifted: {fp_ho}/25"
+    assert fp_loo <= 3, f"Binary propose_representations small-N LOO FWER drifted: {fp_loo}/25"
+
+
+def test_multiclass_confounder_cols_and_predict_logits_parity():
+    """Verify `layer_cake_fit_multiclass` confounder_cols near-zero L2 floor, protected
+    hypersphere compression, and `predict_logits(F_new, include_confounders=True|False)`."""
+    rng = np.random.default_rng(19000)
+    N_tr, M, C = 180, 12, 3
+    y_tr = np.repeat(np.arange(C, dtype=np.int64), N_tr // C)
+    F_tr = rng.standard_normal((N_tr, M))
+    # Feature 0 = strong confounder; features 1, 2 = true invariant class markers
+    F_tr[:, 0] += np.array([2.5, -2.5, 0.0])[y_tr]
+    F_tr[:, 1] += np.array([2.0, 0.0, -2.0])[y_tr]
+    F_tr[:, 2] += np.array([-1.5, 2.2, -0.7])[y_tr]
+    res = ag.layer_cake_fit_multiclass(
+        F_tr, y_tr, n_classes=C, confounder_cols=[0], val_mode="loo",
+        hypersphere_compress=True, max_layers=4, n_null=39, seed=19,
+    )
+    assert res["confounder_ids"] == [0]
+    assert 0 in res["active_ids"]
+    assert {1, 2}.issubset(set(res["discovered_ids"]))
+    lg_with = res["predict_logits"](F_tr, include_confounders=True)
+    lg_without = res["predict_logits"](F_tr, include_confounders=False)
+    assert lg_with.shape == (N_tr, C) and lg_without.shape == (N_tr, C)
+    assert np.max(np.abs(lg_with - lg_without)) > 0.5
+    assert float(np.mean(np.argmax(lg_without, axis=1) == y_tr)) > 0.70
+
+
+
 
 
 

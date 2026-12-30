@@ -57,7 +57,7 @@ def test_public_api():
                  "huddinge_local_maxima_1d", "grow_monomer_pwm", "score_monomer_pwm",
                  "grow_bipartite_pwm", "score_bipartite_pwm"):
         assert callable(getattr(autoseed_graph, name))
-    assert autoseed_graph.__version__ == "0.1.7"
+    assert autoseed_graph.__version__ == "0.1.8"
 
 
 def _planted_csv(tmp_path, undirected):

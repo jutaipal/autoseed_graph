@@ -1,5 +1,44 @@
 # Changes
 
+## v0.1.8 (2026-12-30)
+
+- **Layer-Cake API parity across `layer_cake_fit_binary`, `layer_cake_fit_gaussian`, and
+  `layer_cake_fit_multiclass` (`autoseed_graph.layer_cake`):**
+  - **`confounder_cols` parity on `layer_cake_fit_gaussian`** (forward, `backtrack=True`, and
+    `propose_representations=True`): locks protected confounders into Layer 0 with a near-zero
+    L2 floor (`min(l2_reg, 1e-4)` across primal Ridge, exact weighted Woodbury dual LOO, and
+    hypersphere compression), never evicts confounders during pruning, backward drop-one,
+    multi-group consolidation, or hypersphere compression, masks confounders out of PC/Hessian
+    representation proposals, returns `confounder_ids` and `discovered_ids`, and exposes
+    `predict(F_new, include_confounders=True|False)` matching `layer_cake_fit_binary`.
+  - **`propose_representations=True` parity on `layer_cake_fit_binary`**: adds stall-only
+    unsupervised Marchenko-Pastur spiked-PC basis (`pc_factor`/`pc_resid`, zero $y$-leakage)
+    and unified spectral residual-Hessian proposals on binary residuals
+    $r = y - \sigma(\eta)$, calibrated by exact joint union-max permutation and gated by
+    Val/LOO MDL (returning `proposed_features`, `support_ids`, `effective_dof`,
+    `interaction_pairs`, `interaction_weights`, and updated `predict_logits(F_new, include_confounders=...)`),
+    while keeping `allow_interactions=True` fully backward-compatible.
+  - **Confounder L2-floor, LOO, hypersphere protection, and `predict_logits` parity across
+    binary & multiclass**: `_loo_bits_binary_logistic`, `_kfold_bits_binary_logistic`,
+    `_hypersphere_compress_readout_binary`, `_solve_multiclass_softmax`,
+    `_loo_bits_multiclass_softmax`, and `_hypersphere_compress_readout_multiclass` now honor
+    `unpenalized_prefix` (`min(l2_reg, 1e-4)`) and `protected_ids`; `layer_cake_fit_multiclass`
+    also exposes `predict_logits(F_new, include_confounders=True|False)`.
+  - **FWER & audit verification**: verified pure-null FWER on both binary and Gaussian across
+    `backtrack=True`, `propose_representations=True`, and `soft_floor=True` (both holdout and
+    small-$N$ LOO), plus multi-group consolidation.
+
+## v0.1.6–v0.1.7 (2026-12-28–2026-12-30)
+
+- Dyadic gapped shell graphs & soft Graph-PWM scoring (`autoseed_graph.dyadic`), Layer-Cake
+  CMI peeling & 1-bit Crystal/Fluid MDL gate (`autoseed_graph.layer_cake`), conformal
+  hypersphere noise-push-out compression (`hypersphere_denoise_1edit`,
+  `compress_feature_hypersphere`), small-$N$ analytical PRESS/Newton-LOO & Empirical-Bayes
+  `soft_floor=True` (with omnibus permutation null gate), selective structural backtracking
+  with multi-group consolidation & Gaussian `propose_representations=True`, binary
+  `confounder_cols` & `allow_interactions=True`, and unified Hierarchical PWM Abstractor
+  (`autoseed_graph.hierarchical_pwm`).
+
 ## v0.1.5 (2026-12-27)
 
 - **2-node seed extensions (`max_step=2` in `grow`, `--max-step 2` in `mine_graph.py`):**

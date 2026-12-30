@@ -5,7 +5,7 @@ Autoseed, Toivonen et al. 2020) and motifscan (feature-keeping nulls, excess sco
 generalised from sequences to d-dimensional grids (kmer_nd) and labelled directed
 graphs (graph_motifs; C/OpenMP core in fastmotifs).
 """
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 from . import kmer_nd, graph_motifs, shoulders, pwm_grow, dyadic, layer_cake, hierarchical_pwm
 from .graph_motifs import (canonical, count_fragments, local_maxima, grow, randomized,
