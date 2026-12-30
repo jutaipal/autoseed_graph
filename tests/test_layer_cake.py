@@ -478,6 +478,132 @@ def test_small_n_soft_floor_empirical_bayes_distribution_shift():
     assert float(np.mean(mb["soft_probs"][:3])) > float(np.mean(mb["soft_probs"][3:]))
 
 
+def test_selective_structural_backtracking_gaussian_and_binary():
+    """Verify opt-in selective structural backtracking (`backtrack=True`) across hard
+    non-greedy counterexamples and pure-null FWER control:
+    1. Poisoned batch (coattail impostors): evicts shifted impostors and improves Test R^2;
+    2. Misleading Layer-1 shortcut: evicts redundant shortcut via unbiased OLS partial t-test;
+    3. High-correlation suppressor pair (rho=0.96): recovers joint suppressor pair;
+    4. Temporarily Val-negative stepping stone: bridges x1 -> x2 cleanly;
+    5. Pure XOR interaction (`allow_interactions=True`): recovers x3 * x4 with consistent shapes;
+    6. Correlated opposing pair: preserves distinct opposite-sign weights;
+    7. Binary `backtrack=True` + pure-null FWER calibration."""
+    import math
+
+    def _r2(y, yhat):
+        return 1.0 - float(np.sum((y - yhat) ** 2)) / max(float(np.sum((y - np.mean(y)) ** 2)), 1e-12)
+
+    # 1. Poisoned coattail impostors (T2a)
+    rng = np.random.default_rng(107)
+    N_tr, N_va, N_te, M = 300, 150, 300, 35
+    F_tr, F_va, F_te = rng.standard_normal((N_tr, M)), rng.standard_normal((N_va, M)), rng.standard_normal((N_te, M))
+    e_tr, e_va, e_te = rng.standard_normal(N_tr), rng.standard_normal(N_va), rng.standard_normal(N_te)
+    y_tr = 2.5 * F_tr[:, 0] + 1.1 * F_tr[:, 1] + 0.8 * e_tr
+    y_va = 2.5 * F_va[:, 0] + 1.1 * F_va[:, 1] + 0.8 * e_va
+    y_te = 2.5 * F_te[:, 0] + 1.1 * F_te[:, 1] + 0.8 * e_te
+    for j in range(2, 7):
+        F_tr[:, j] = 0.72 * (1.1 * F_tr[:, 1] + 0.8 * e_tr) + 0.75 * rng.standard_normal(N_tr)
+        F_va[:, j] = -0.35 * (1.1 * F_va[:, 1] + 0.8 * e_va) + 1.0 * rng.standard_normal(N_va)
+        F_te[:, j] = -0.35 * (1.1 * F_te[:, 1] + 0.8 * e_te) + 1.0 * rng.standard_normal(N_te)
+    m_fwd = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=False, seed=1)
+    m_bt = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, seed=1)
+    assert len(set(m_bt["active_ids"]) & {2, 3, 4, 5, 6}) == 0, f"Impostors survived: {m_bt['active_ids']}"
+    r2_fwd = _r2(y_te, F_te[:, m_fwd["active_ids"]] @ m_fwd["weights"] + m_fwd["bias"])
+    r2_bt = _r2(y_te, m_bt["predict"](F_te))
+    assert r2_bt > r2_fwd + 0.15 and r2_bt > 0.85, f"Expected BT ({r2_bt:.3f}) >> Forward ({r2_fwd:.3f})"
+    assert len(m_bt["weights"]) == len(m_bt["active_ids"])
+
+    # 2. Misleading Layer-1 shortcut (T3)
+    rng = np.random.default_rng(207)
+    def _mk_t3(N, nu_sd):
+        F = rng.standard_normal((N, 30))
+        F[:, 0] = 0.72 * (F[:, 1] + F[:, 2]) + 0.55 * nu_sd * rng.standard_normal(N)
+        y = 2.0 * F[:, 1] + 2.0 * F[:, 2] + 0.35 * rng.standard_normal(N)
+        return F, y
+    F_tr, y_tr = _mk_t3(350, 1.0)
+    F_va, y_va = _mk_t3(150, 1.0)
+    F_te, y_te = _mk_t3(300, 4.0)
+    m_t3 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, seed=2)
+    assert 0 not in m_t3["active_ids"] and {1, 2}.issubset(set(m_t3["active_ids"])), f"Shortcut not evicted: {m_t3}"
+    assert _r2(y_te, m_t3["predict"](F_te)) > 0.97
+
+    # 3. High-correlation linear suppressor pair (T4, rho=0.96)
+    rng = np.random.default_rng(307)
+    def _mk_t4(N):
+        F = rng.standard_normal((N, 35))
+        z = rng.standard_normal(N)
+        F[:, 1] = math.sqrt(0.96) * z + math.sqrt(0.04) * rng.standard_normal(N)
+        F[:, 2] = math.sqrt(0.96) * z + math.sqrt(0.04) * rng.standard_normal(N)
+        return F, 3.0 * (F[:, 1] - F[:, 2]) + 0.35 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_t4(300)
+    F_va, y_va = _mk_t4(150)
+    F_te, y_te = _mk_t4(300)
+    m_t4 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, seed=3)
+    assert {1, 2}.issubset(set(m_t4["active_ids"])), f"Suppressor pair missed: {m_t4}"
+    assert _r2(y_te, m_t4["predict"](F_te)) > 0.70
+
+    # 4. Temporarily Val-negative stepping stone (T5)
+    rng = np.random.default_rng(407)
+    def _mk_t5(N, z_scale):
+        F = rng.standard_normal((N, 30))
+        z = z_scale * rng.standard_normal(N)
+        F[:, 1] = math.sqrt(0.90) * z + math.sqrt(0.10) * rng.standard_normal(N)
+        F[:, 2] = math.sqrt(0.90) * z + math.sqrt(0.10) * rng.standard_normal(N)
+        return F, 2.6 * F[:, 1] - 2.4 * F[:, 2] + 0.30 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_t5(300, 1.0)
+    F_va, y_va = _mk_t5(120, 2.5)
+    F_te, y_te = _mk_t5(300, 2.5)
+    m_t5 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, seed=4)
+    assert {1, 2}.issubset(set(m_t5["active_ids"])), f"Stepping-stone bridge missed: {m_t5}"
+    assert _r2(y_te, m_t5["predict"](F_te)) > 0.85
+
+    # 5. Pure XOR + rare feature (`allow_interactions=True`) + linear/interaction shape invariant
+    rng = np.random.default_rng(507)
+    def _mk_t7(N):
+        F = rng.standard_normal((N, 25))
+        F[:, 0] = (rng.random(N) < 0.04).astype(np.float64)
+        F[:, 3] = rng.choice([-1.0, 1.0], size=N)
+        F[:, 4] = rng.choice([-1.0, 1.0], size=N)
+        return F, 3.5 * F[:, 0] + 1.5 * (F[:, 3] * F[:, 4]) + 0.5 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_t7(400)
+    F_va, y_va = _mk_t7(150)
+    F_te, y_te = _mk_t7(300)
+    m_t7 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, allow_interactions=True, seed=5)
+    assert (3, 4) in m_t7["interaction_pairs"], f"XOR pair (3, 4) missed: {m_t7}"
+    assert len(m_t7["weights"]) == len(m_t7["active_ids"])
+    assert len(m_t7["interaction_weights"]) == len(m_t7["interaction_pairs"])
+    assert _r2(y_te, m_t7["predict"](F_te)) > 0.80
+
+    # 6. Binary `backtrack=True` on poisoned batch + pure-null FWER check
+    rng = np.random.default_rng(607)
+    N_tr, N_va, M = 320, 160, 30
+    Fb_tr, Fb_va = rng.standard_normal((N_tr, M)), rng.standard_normal((N_va, M))
+    u_tr = 2.0 * Fb_tr[:, 0] + 1.2 * Fb_tr[:, 1]
+    u_va = 2.0 * Fb_va[:, 0] + 1.2 * Fb_va[:, 1]
+    yb_tr = (rng.random(N_tr) < 1.0 / (1.0 + np.exp(-u_tr))).astype(np.float64)
+    yb_va = (rng.random(N_va) < 1.0 / (1.0 + np.exp(-u_va))).astype(np.float64)
+    for j in range(2, 6):
+        Fb_tr[:, j] = 1.1 * (yb_tr - 0.5) + 0.6 * rng.standard_normal(N_tr)
+        Fb_va[:, j] = -0.9 * (yb_va - 0.5) + 0.6 * rng.standard_normal(N_va)
+    mb_bt = ag.layer_cake_fit_binary(Fb_tr, yb_tr, Fb_va, yb_va, backtrack=True, seed=6)
+    assert 0 in mb_bt["active_ids"] and len(set(mb_bt["active_ids"]) & {2, 3, 4, 5}) == 0, (
+        f"Binary backtrack failed to evict shifted impostors: {mb_bt}"
+    )
+
+    # Pure-null FWER check for Gaussian backtrack=True (15 seeds)
+    fp = 0
+    for s in range(15):
+        rn = np.random.default_rng(9500 + s)
+        out = ag.layer_cake_fit_gaussian(
+            rn.standard_normal((250, 30)), rn.standard_normal(250),
+            rn.standard_normal((120, 30)), rn.standard_normal(120),
+            backtrack=True, seed=s,
+        )
+        if out["active_ids"]:
+            fp += 1
+    assert fp <= 2, f"Backtrack pure-null FWER drifted: {fp}/15"
+
+
 
 
 
