@@ -1056,6 +1056,42 @@ def test_multiclass_confounder_cols_and_predict_logits_parity():
     assert float(np.mean(np.argmax(lg_without, axis=1) == y_tr)) > 0.70
 
 
+def test_soft_floor_predict_callable_and_confounder_ids_parity():
+    """Verify soft_floor=True exposes predict/predict_logits, confounder_ids, and discovered_ids
+    in BOTH active EB fits and null-floor early returns without altering linear predictions."""
+    rng = np.random.default_rng(19500)
+    N, M = 100, 8
+    F = rng.standard_normal((N, M))
+    y_g = 2.0 * F[:, 0] + 1.5 * F[:, 7] + 0.3 * rng.standard_normal(N)
+    y_b = (rng.random(N) < 1.0 / (1.0 + np.exp(-(2.2 * F[:, 0] + 1.6 * F[:, 7])))).astype(np.float64)
+
+    fg = ag.layer_cake_fit_gaussian(F, y_g, confounder_cols=[7], soft_floor=True, n_null=25, seed=7)
+    fb = ag.layer_cake_fit_binary(F, y_b, confounder_cols=[7], soft_floor=True, n_null=25, seed=7)
+
+    assert fg["confounder_ids"] == [7] and 7 not in fg["discovered_ids"]
+    assert fb["confounder_ids"] == [7] and 7 not in fb["discovered_ids"]
+    assert callable(fg["predict"]) and callable(fb["predict_logits"])
+    # Exact equivalence with manual linear readout
+    pred_g_all = fg["predict"](F, include_confounders=True)
+    manual_g = fg["bias"] + F[:, fg["active_ids"]] @ fg["weights"]
+    assert np.allclose(pred_g_all, manual_g, atol=1e-12)
+    pred_g_noc = fg["predict"](F, include_confounders=False)
+    assert np.max(np.abs(pred_g_all - pred_g_noc)) > 0.5
+
+    lg_b_all = fb["predict_logits"](F, include_confounders=True)
+    manual_b = fb["bias"] + F[:, fb["active_ids"]] @ fb["weights"]
+    assert np.allclose(lg_b_all, manual_b, atol=1e-12)
+    lg_b_noc = fb["predict_logits"](F, include_confounders=False)
+    assert np.max(np.abs(lg_b_all - lg_b_noc)) > 0.5
+
+    # Pure-null early return also exposes callables cleanly
+    fg_null = ag.layer_cake_fit_gaussian(F, rng.standard_normal(N), confounder_cols=[7], soft_floor=True, n_null=25, seed=9)
+    fb_null = ag.layer_cake_fit_binary(F, rng.integers(0, 2, size=N).astype(np.float64), confounder_cols=[7], soft_floor=True, n_null=25, seed=9)
+    assert callable(fg_null["predict"]) and fg_null["predict"](F, include_confounders=False).shape == (N,)
+    assert callable(fb_null["predict_logits"]) and fb_null["predict_logits"](F, include_confounders=False).shape == (N,)
+
+
+
 
 
 

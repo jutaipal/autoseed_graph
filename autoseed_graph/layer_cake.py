@@ -666,6 +666,32 @@ def _omnibus_top_k_rejected(
     return bool(obs_stat > float(ns[q_idx]))
 
 
+def _make_linear_predictor(
+    active_ids: Sequence[int],
+    weights: np.ndarray,
+    bias: float,
+    conf_set: Set[int],
+):
+    ids_tuple = tuple(int(i) for i in active_ids)
+    w_arr = np.asarray(weights, dtype=np.float64).copy()
+    b_val = float(bias)
+    c_set = frozenset(int(c) for c in conf_set)
+
+    def _predict_fn(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
+        Fn = np.asarray(F_new, dtype=np.float64)
+        out = np.full(len(Fn), b_val, dtype=np.float64)
+        if ids_tuple:
+            if include_confounders or not c_set:
+                out = out + Fn[:, list(ids_tuple)] @ w_arr
+            else:
+                keep_p = [j for j, cid in enumerate(ids_tuple) if cid not in c_set]
+                if keep_p:
+                    out = out + Fn[:, [ids_tuple[j] for j in keep_p]] @ w_arr[keep_p]
+        return out
+
+    return _predict_fn
+
+
 def _fit_soft_floor_binary(
     F_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -681,6 +707,7 @@ def _fit_soft_floor_binary(
     soft_floor_temp: float,
     soft_floor_min_prob: float,
     seed: int,
+    confounder_cols: Optional[Sequence[int]] = None,
 ) -> Dict[str, object]:
     """Empirical-Bayes soft-floor shrinkage for binary classification (small-N / shifted regimes).
 
@@ -690,6 +717,13 @@ def _fit_soft_floor_binary(
     and selecting ``(gamma, l2)`` via hold-out or analytical Newton-LOO validation.
     """
     N_tr, M = F_tr.shape
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
     p0 = float(np.clip(np.mean(y_tr), 1e-6, 1.0 - 1e-6))
     b0 = math.log(p0 / (1.0 - p0))
     scr = cmi_screen_binary(
@@ -707,8 +741,11 @@ def _fit_soft_floor_binary(
         top_ids = top_ids[pi_check >= float(soft_floor_min_prob)]
     cand_ids = [int(i) for i in top_ids]
     if not cand_ids:
+        w_empty = np.zeros(0, dtype=np.float64)
         return dict(
-            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            active_ids=[], weights=w_empty, bias=float(b0),
+            confounder_ids=conf_ids, discovered_ids=[],
+            predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
@@ -724,8 +761,11 @@ def _fit_soft_floor_binary(
         )
     )
     if not single_rejected and not omnibus_rejected:
+        w_empty = np.zeros(0, dtype=np.float64)
         return dict(
-            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            active_ids=[], weights=w_empty, bias=float(b0),
+            confounder_ids=conf_ids, discovered_ids=[],
+            predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
@@ -773,8 +813,11 @@ def _fit_soft_floor_binary(
         n_grid = max(1, len(gamma_grid) * len(l2_grid))
         req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
         if (null_bits - best_bits) <= req_gain:
+            w_empty = np.zeros(0, dtype=np.float64)
             return dict(
-                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                active_ids=[], weights=w_empty, bias=float(b0),
+                confounder_ids=conf_ids, discovered_ids=[],
+                predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
                 n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
                 val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
             )
@@ -788,6 +831,9 @@ def _fit_soft_floor_binary(
         active_ids=cand_ids,
         weights=w_out,
         bias=float(b_out),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in cand_ids if i not in conf_set],
+        predict_logits=_make_linear_predictor(cand_ids, w_out, float(b_out), conf_set),
         n_layers=1,
         n_hypersphere_zeroed=0,
         stop_reason="soft_floor_eb_fit",
@@ -821,6 +867,7 @@ def _fit_soft_floor_gaussian(
     soft_floor_temp: float,
     soft_floor_min_prob: float,
     seed: int,
+    confounder_cols: Optional[Sequence[int]] = None,
 ) -> Dict[str, object]:
     """Empirical-Bayes soft-floor shrinkage for Gaussian regression (small-N / shifted regimes).
 
@@ -831,6 +878,13 @@ def _fit_soft_floor_gaussian(
     dual fast path when ``M > N``) or held-out validation.
     """
     N_tr, M = F_tr.shape
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
     b0 = float(np.mean(y_tr))
     scr = cmi_screen_gaussian(
         np.full(N_tr, b0, dtype=np.float64), F_tr, y_tr, set(), rule_bits=rule_bits,
@@ -846,8 +900,11 @@ def _fit_soft_floor_gaussian(
     else:
         cand_ids = list(range(M))
     if not cand_ids:
+        w_empty = np.zeros(0, dtype=np.float64)
         return dict(
-            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            active_ids=[], weights=w_empty, bias=float(b0),
+            confounder_ids=conf_ids, discovered_ids=[],
+            predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
@@ -863,8 +920,11 @@ def _fit_soft_floor_gaussian(
         )
     )
     if not single_rejected and not omnibus_rejected:
+        w_empty = np.zeros(0, dtype=np.float64)
         return dict(
-            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            active_ids=[], weights=w_empty, bias=float(b0),
+            confounder_ids=conf_ids, discovered_ids=[],
+            predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
@@ -912,8 +972,11 @@ def _fit_soft_floor_gaussian(
         n_grid = max(1, len(gamma_grid) * len(l2_grid))
         req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
         if (null_bits - best_bits) <= req_gain:
+            w_empty = np.zeros(0, dtype=np.float64)
             return dict(
-                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                active_ids=[], weights=w_empty, bias=float(b0),
+                confounder_ids=conf_ids, discovered_ids=[],
+                predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
                 n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
                 val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
             )
@@ -929,6 +992,9 @@ def _fit_soft_floor_gaussian(
         active_ids=cand_ids,
         weights=w_out,
         bias=float(b_out),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in cand_ids if i not in conf_set],
+        predict=_make_linear_predictor(cand_ids, w_out, float(b_out), conf_set),
         n_layers=1,
         n_hypersphere_zeroed=0,
         stop_reason="soft_floor_eb_fit",
@@ -1600,6 +1666,7 @@ def layer_cake_fit_binary(
         return _fit_soft_floor_binary(
             F_tr, y_tr, F_va, y_va, rule_bits, l2_reg, n_null, alpha,
             threshold_mode, null_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
+            confounder_cols=confounder_cols,
         )
 
     if backtrack or propose_representations:
@@ -3527,6 +3594,7 @@ def layer_cake_fit_gaussian(
         return _fit_soft_floor_gaussian(
             F_tr, y_tr, F_va, y_va, rule_bits, l2_reg, n_null, alpha,
             threshold_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
+            confounder_cols=confounder_cols,
         )
 
     if backtrack or propose_representations:
