@@ -317,6 +317,7 @@ def _solve_binary_logistic(
     frozen_prefix: int = 0,
     prev_w: Optional[np.ndarray] = None,
     prev_b: float = 0.0,
+    unpenalized_prefix: int = 0,
 ) -> Tuple[np.ndarray, float]:
     N = len(y_tr)
     if frozen_prefix > 0 and prev_w is not None:
@@ -328,20 +329,23 @@ def _solve_binary_logistic(
         X = F_tr[:, active_ids]
         fit_bias = True
     K = X.shape[1]
+    reg_vec = np.full(K, float(l2_reg), dtype=np.float64)
+    if unpenalized_prefix > 0 and frozen_prefix == 0:
+        reg_vec[:min(K, int(unpenalized_prefix))] = min(float(l2_reg), 1e-4)
 
     def fg(params):
         w, b = (params[:-1], params[-1]) if fit_bias else (params, 0.0)
         lg = base_lg + X @ w + b
         p = _sigmoid(lg)
-        loss = float(np.mean(np.logaddexp(0.0, lg) - y_tr * lg)) + 0.5 * l2_reg * float(np.sum(w * w))
+        loss = float(np.mean(np.logaddexp(0.0, lg) - y_tr * lg)) + 0.5 * float(np.sum(reg_vec * w * w))
         diff = (p - y_tr) / float(N)
-        gw = X.T @ diff + l2_reg * w
+        gw = X.T @ diff + reg_vec * w
         if fit_bias:
             return loss, np.concatenate([gw, np.array([float(np.sum(diff))])])
         return loss, gw
 
     x0 = np.zeros(K + (1 if fit_bias else 0), dtype=np.float64)
-    opt = minimize(fg, x0, jac=True, method="L-BFGS-B", options={"maxiter": 60})
+    opt = minimize(fg, x0, jac=True, method="L-BFGS-B", options={"maxiter": 80})
     if fit_bias:
         return opt.x[:-1], float(opt.x[-1])
     return np.concatenate([prev_w, opt.x]), float(prev_b)
@@ -564,6 +568,66 @@ def _hypersphere_compress_readout_gaussian(
     return cand_ids, cand_w, cand_b, n_zeroed
 
 
+def _omnibus_top_k_rejected(
+    F_tr: np.ndarray,
+    r_vec: np.ndarray,
+    cmi_obs: np.ndarray,
+    is_binary: bool,
+    p0: float = 0.5,
+    k_top: int = 8,
+    n_null: int = 59,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> bool:
+    """Exact leakage-free permutation omnibus test on the sum of the top-k CMI features.
+
+    Used by ``soft_floor=True`` when no single feature crosses ``floor_bits`` so distributed
+    multi-feature weak signals can still open Empirical-Bayes shrinkage WITHOUT leaking
+    in-sample CMI rankings into LOO validation on pure noise.
+    """
+    N, M = F_tr.shape
+    if M == 0 or N < 5:
+        return False
+    k_use = min(M, max(1, int(k_top)))
+    obs_stat = float(np.sum(np.sort(cmi_obs)[-k_use:]))
+
+    Fc = F_tr - np.mean(F_tr, axis=0, keepdims=True)
+    f_ss = np.sum(Fc * Fc, axis=0)
+    valid = f_ss > 1e-12
+    if not np.any(valid):
+        return False
+
+    rc = r_vec - float(np.mean(r_vec))
+    r_ss = float(np.dot(rc, rc))
+    if r_ss <= 1e-12:
+        return False
+
+    if is_binary:
+        var_y = max(float(p0) * (1.0 - float(p0)), 1e-6)
+        denom = np.where(valid, var_y * f_ss, 1.0)
+        scale_bits = 1.0 / (2.0 * math.log(2.0))
+        def _cmi_perm(rp: np.ndarray) -> np.ndarray:
+            num = (rp @ Fc) ** 2
+            return np.where(valid, scale_bits * (num / denom), 0.0)
+    else:
+        denom = np.sqrt(np.where(valid, f_ss * r_ss, 1.0))
+        def _cmi_perm(rp: np.ndarray) -> np.ndarray:
+            corr2 = np.clip(np.where(valid, ((rp @ Fc) / denom) ** 2, 0.0), 0.0, 1.0 - 1e-12)
+            return -0.5 * float(N) * np.log(1.0 - corr2) / math.log(2.0)
+
+    n_p = max(int(n_null), 59)
+    alpha_o = max(1e-4, 0.5 * float(alpha))
+    rng = np.random.default_rng(seed)
+    null_stats = np.zeros(n_p, dtype=np.float64)
+    for k in range(n_p):
+        rp = rc[rng.permutation(N)]
+        cn = _cmi_perm(rp)
+        null_stats[k] = float(np.sum(np.sort(cn)[-k_use:]))
+    ns = np.sort(null_stats)
+    q_idx = min(n_p - 1, max(0, int(math.ceil((n_p + 1) * (1.0 - alpha_o))) - 1))
+    return bool(obs_stat > float(ns[q_idx]))
+
+
 def _fit_soft_floor_binary(
     F_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -611,22 +675,27 @@ def _fit_soft_floor_binary(
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
 
-    # Exact conformal / Kraft null gate: prevent soft_floor from fitting 256 features on pure noise!
+    # Exact leakage-free conformal + omnibus permutation null gate:
+    # Prevents soft_floor from fitting 256 noise features on pure noise in BOTH holdout AND LOO!
     single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
+    omnibus_rejected = (
+        True if single_rejected
+        else _omnibus_top_k_rejected(
+            F_tr, y_tr - p0, cmi, is_binary=True, p0=p0, k_top=8,
+            n_null=max(n_null, 59), alpha=alpha, seed=seed + 193,
+        )
+    )
+    if not single_rejected and not omnibus_rejected:
+        return dict(
+            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+        )
+
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
         null_bits = _nll_bits_binary(np.full(len(y_va), b0, dtype=np.float64), y_va)
-    elif val_mode_used == "loo":
-        null_bits = _loo_bits_binary_logistic(F_tr, y_tr, [], np.zeros(0, dtype=np.float64), b0, l2_reg)
-    elif val_mode_used == "kfold":
-        null_bits = _kfold_bits_binary_logistic(F_tr, y_tr, [], l2_reg, seed=seed)
     else:
         null_bits = math.inf
-        if not single_rejected:
-            return dict(
-                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
-                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-            )
 
     X_sub = F_tr[:, cand_ids]
     mu = np.mean(X_sub, axis=0)
@@ -745,20 +814,27 @@ def _fit_soft_floor_gaussian(
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
 
-    # Exact conformal / Kraft null gate: prevent Gaussian soft_floor from fitting M noise features!
+    # Exact leakage-free conformal + omnibus permutation null gate:
+    # Prevents Gaussian soft_floor from fitting M noise features in BOTH holdout AND LOO!
     single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
+    omnibus_rejected = (
+        True if single_rejected
+        else _omnibus_top_k_rejected(
+            F_tr, y_tr - b0, cmi, is_binary=False, k_top=8,
+            n_null=max(n_null, 59), alpha=alpha, seed=seed + 193,
+        )
+    )
+    if not single_rejected and not omnibus_rejected:
+        return dict(
+            active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+        )
+
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
         null_bits = _nll_bits_gaussian(np.full(len(y_va), b0, dtype=np.float64), np.asarray(y_va, dtype=np.float64))
-    elif val_mode_used == "loo":
-        null_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, [], l2_reg)
     else:
         null_bits = math.inf
-        if not single_rejected:
-            return dict(
-                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
-                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-            )
 
     X_sub = F_tr[:, cand_ids]
     mu = np.mean(X_sub, axis=0)
@@ -875,6 +951,7 @@ def _layer_cake_fit_binary_backtrack(
     val_mode_used: str,
     hypersphere_compress: bool,
     max_lookahead: int,
+    confounder_cols: Optional[Sequence[int]],
     seed: int,
 ) -> Dict[str, object]:
     """Selective structural backtracking Layer-Cake solver for binary classification.
@@ -886,7 +963,7 @@ def _layer_cake_fit_binary_backtrack(
     - Signal B (adaptive-cost backward drop-one): O(N_va * K) validation-gradient
       pre-filter (``w_j * g_val_j > 0``) unioned with weak Wald ``|z_j| < 2.0`` (<= 8 probes),
       paying ``log2(n_probed + 1)`` bits for impostor eviction and banning evicted IDs to
-      prevent ping-pong thrashing.
+      prevent ping-pong thrashing (never evicting protected ``confounder_cols``).
     - Signal C (bounded provisional lookahead): at most ``max_lookahead`` 1-step bridge
       attempts when the top CMI candidate fails immediate validation (``+2.0`` bits branch tax).
     """
@@ -897,11 +974,24 @@ def _layer_cake_fit_binary_backtrack(
         F_va = np.asarray(F_va, dtype=np.float64)
         y_va = np.asarray(y_va, dtype=np.float64)
 
-    active_ids: List[int] = []
-    w = np.zeros(0, dtype=np.float64)
-    b = b0
-    lg_tr = np.full(N_tr, b0, dtype=np.float64)
-    best_va_bits = _eval_val_binary(F_tr, y_tr, F_va, y_va, [], w, b0, l2_reg, val_mode_used, seed=seed)
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
+
+    active_ids: List[int] = list(conf_ids)
+    n_conf = len(conf_ids)
+    if active_ids:
+        w, b = _solve_binary_logistic(F_tr, y_tr, active_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
+        lg_tr = F_tr[:, active_ids] @ w + b
+    else:
+        w = np.zeros(0, dtype=np.float64)
+        b = b0
+        lg_tr = np.full(N_tr, b0, dtype=np.float64)
+    best_va_bits = _eval_val_binary(F_tr, y_tr, F_va, y_va, active_ids, w, b, l2_reg, val_mode_used, seed=seed)
 
     n_solves = 0
     n_screens = 0
@@ -918,7 +1008,7 @@ def _layer_cake_fit_binary_backtrack(
                 F_tr, y_tr, F_va, y_va, [], np.zeros(0, dtype=np.float64), b0, l2_reg, val_mode_used, seed=seed + s_off
             )
         n_solves += 1
-        wi, bi = _solve_binary_logistic(F_tr, y_tr, ids, l2_reg=l2_reg)
+        wi, bi = _solve_binary_logistic(F_tr, y_tr, ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
         vi = _eval_val_binary(F_tr, y_tr, F_va, y_va, ids, wi, bi, l2_reg, val_mode_used, seed=seed + s_off)
         return wi, bi, vi
 
@@ -943,7 +1033,7 @@ def _layer_cake_fit_binary_backtrack(
                 drop_gain = cur_w * g_val
                 val_suspect = [int(j) for j in np.argsort(-drop_gain) if drop_gain[j] > 0.0][:6]
             weak_z = [int(j) for j in np.argsort(z_stats) if z_stats[j] < 2.0][:6]
-            cand_pos = list(dict.fromkeys(val_suspect + weak_z))[:8]
+            cand_pos = [j for j in dict.fromkeys(val_suspect + weak_z) if cur_ids[j] not in conf_set][:8]
             if not cand_pos:
                 break
             adapt_tax = math.log2(float(len(cand_pos) + 1))
@@ -1086,21 +1176,28 @@ def _layer_cake_fit_binary_backtrack(
         ))
 
     n_hs_zeroed = 0
-    if hypersphere_compress and len(active_ids) >= 2:
+    if hypersphere_compress and not conf_set and len(active_ids) >= 2:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
             F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
         )
 
-    def _predict_logits(F_new: np.ndarray) -> np.ndarray:
+    def _predict_logits(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
         F_new = np.asarray(F_new, dtype=np.float64)
         if not active_ids:
             return np.full(F_new.shape[0], float(b), dtype=np.float64)
-        return F_new[:, active_ids] @ w + float(b)
+        if include_confounders or not conf_set:
+            return F_new[:, active_ids] @ w + float(b)
+        keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+        if not keep_p:
+            return np.full(F_new.shape[0], float(b), dtype=np.float64)
+        return F_new[:, [active_ids[j] for j in keep_p]] @ w[keep_p] + float(b)
 
     return dict(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in active_ids if i not in conf_set],
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
         val_mode_used=val_mode_used,
@@ -1209,7 +1306,7 @@ def layer_cake_fit_binary(
             F_tr, y_tr, F_va, y_va, rule_bits, max_layers, per_layer_k, max_corr,
             l2_reg, min_val_gain_bits, n_null, alpha, use_kraft_round_tax,
             threshold_mode, null_mode, val_mode_used, hypersphere_compress,
-            max_lookahead, seed,
+            max_lookahead, confounder_cols, seed,
         )
 
     conf_ids: List[int] = []
@@ -1221,8 +1318,9 @@ def layer_cake_fit_binary(
     conf_set = set(conf_ids)
 
     active_ids: List[int] = list(conf_ids)
+    n_conf = len(conf_ids)
     if active_ids:
-        w, b = _solve_binary_logistic(F_tr, y_tr, active_ids, l2_reg=l2_reg)
+        w, b = _solve_binary_logistic(F_tr, y_tr, active_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf)
         lg_tr = F_tr[:, active_ids] @ w + b
     else:
         w = np.zeros(0, dtype=np.float64)
@@ -1278,6 +1376,7 @@ def layer_cake_fit_binary(
             frozen_prefix=(0 if joint_solve else prev_n),
             prev_w=(None if joint_solve else w),
             prev_b=b,
+            unpenalized_prefix=(n_conf if joint_solve else 0),
         )
 
         n_pruned = 0
@@ -1286,7 +1385,9 @@ def layer_cake_fit_binary(
             n_pruned = len(cand_ids) - len(keep)
             if n_pruned > 0 and keep:
                 cand_ids = [cand_ids[j] for j in keep]
-                cand_w, cand_b = _solve_binary_logistic(F_tr, y_tr, cand_ids, l2_reg=l2_reg)
+                cand_w, cand_b = _solve_binary_logistic(
+                    F_tr, y_tr, cand_ids, l2_reg=l2_reg, unpenalized_prefix=n_conf,
+                )
 
         va_bits = math.inf
         if val_mode_used != "none":
@@ -1411,11 +1512,16 @@ def layer_cake_fit_binary(
                     interaction_pairs=[cand_pairs[pi] for pi in new_p],
                 ))
 
-    def _predict_logits_binary(F_new: np.ndarray) -> np.ndarray:
+    def _predict_logits_binary(F_new: np.ndarray, include_confounders: bool = True) -> np.ndarray:
         Fn = np.asarray(F_new, dtype=np.float64)
         out_lg = np.full(len(Fn), float(b), dtype=np.float64)
         if active_ids:
-            out_lg = out_lg + Fn[:, active_ids] @ w
+            if include_confounders or not conf_set:
+                out_lg = out_lg + Fn[:, active_ids] @ w
+            else:
+                keep_p = [j for j, cid in enumerate(active_ids) if cid not in conf_set]
+                if keep_p:
+                    out_lg = out_lg + Fn[:, [active_ids[j] for j in keep_p]] @ w[keep_p]
         if interaction_pairs:
             for (a, bp), wi in zip(interaction_pairs, interaction_weights):
                 out_lg = out_lg + float(wi) * ((Fn[:, a] - mu_orig[a]) / sd_orig[a]) * ((Fn[:, bp] - mu_orig[bp]) / sd_orig[bp])

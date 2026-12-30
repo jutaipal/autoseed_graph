@@ -715,7 +715,8 @@ def test_multigroup_consolidation_and_representation_proposal():
 
 
 def test_soft_floor_respects_pure_null_fwer():
-    """Regression: soft_floor=True must NOT accept 256 noise features on pure permuted-label null."""
+    """Regression: soft_floor=True must NOT accept noise features on pure permuted-label null
+    in EITHER holdout (N=240, M=80) OR high-D LOO mode (N=100, M=256)."""
     fp_bin, fp_gau = 0, 0
     for s in range(10):
         rng = np.random.default_rng(12000 + s)
@@ -734,8 +735,87 @@ def test_soft_floor_respects_pure_null_fwer():
         )
         if rg["n_layers"] > 0:
             fp_gau += 1
-    assert fp_bin <= 1, f"Binary soft_floor pure-null FWER drifted: {fp_bin}/10"
-    assert fp_gau <= 1, f"Gaussian soft_floor pure-null FWER drifted: {fp_gau}/10"
+    assert fp_bin <= 1, f"Binary soft_floor holdout pure-null FWER drifted: {fp_bin}/10"
+    assert fp_gau <= 1, f"Gaussian soft_floor holdout pure-null FWER drifted: {fp_gau}/10"
+
+    # High-D small-N LOO pure-null check (N=100, M=256: previously leaked 19/20 FPs!)
+    fp_b_loo, fp_g_loo = 0, 0
+    for s in range(15):
+        rng = np.random.default_rng(15500 + s)
+        F_tr = rng.standard_normal((100, 256))
+        rb = ag.layer_cake_fit_binary(
+            F_tr, rng.integers(0, 2, size=100).astype(np.float64),
+            soft_floor=True, n_null=39, alpha=0.05, seed=s,
+        )
+        if rb["n_layers"] > 0:
+            fp_b_loo += 1
+        rg = ag.layer_cake_fit_gaussian(
+            F_tr, rng.standard_normal(100),
+            soft_floor=True, n_null=39, alpha=0.05, seed=s,
+        )
+        if rg["n_layers"] > 0:
+            fp_g_loo += 1
+    assert fp_b_loo <= 2, f"Binary soft_floor LOO pure-null FWER drifted: {fp_b_loo}/15"
+    assert fp_g_loo <= 2, f"Gaussian soft_floor LOO pure-null FWER drifted: {fp_g_loo}/15"
+
+
+def test_domain_confounding_unseen_domain_rescue():
+    """RAID-style domain-label confounding regression test:
+    Training domains 0-1 have 0 human samples (100% AI) with strong formatting shortcuts
+    that invert on unseen test domain 4; mixed domains 2-3 have both classes. Locking
+    domain one-hot indicators via `confounder_cols` + scoring with `include_confounders=False`
+    prevents learning domain shortcuts and achieves strong unseen-domain AUC (forward & backtrack)."""
+    from sklearn.metrics import roc_auc_score
+
+    rng = np.random.default_rng(16000)
+    # 4 train domains (0,1 = AI-only like reddit/reviews; 2,3 = balanced) + 1 unseen test domain
+    n_per = 90
+    dom_tr = np.repeat(np.arange(4), n_per)
+    N_tr = len(dom_tr)
+    M_feat = 16
+    F_tr = rng.standard_normal((N_tr, M_feat + 4))
+    # One-hot domain confounder columns at indices M_feat .. M_feat+3
+    F_tr[:, M_feat:] = 0.0
+    for d in range(4):
+        F_tr[dom_tr == d, M_feat + d] = 1.0
+    # True domain-invariant signal on features 0, 1
+    y_tr = np.zeros(N_tr, dtype=np.float64)
+    for i in range(N_tr):
+        if dom_tr[i] in (0, 1):
+            y_tr[i] = 1.0  # 0 human samples in domains 0 & 1!
+        else:
+            p = 1.0 / (1.0 + np.exp(-(1.8 * F_tr[i, 0] - 1.5 * F_tr[i, 1])))
+            y_tr[i] = float(rng.random() < p)
+    # Formatting shortcuts (features 2, 3) strongly mark AI-only domains 0 & 1 on Train!
+    is_ai_dom = np.isin(dom_tr, [0, 1]).astype(np.float64)
+    F_tr[:, 2] += 3.0 * is_ai_dom
+    F_tr[:, 3] -= 2.8 * is_ai_dom
+
+    # Unseen test domain: balanced labels driven by (0, 1), with INVERTED formatting shortcuts (2, 3)!
+    N_te = 240
+    F_te = rng.standard_normal((N_te, M_feat + 4))
+    F_te[:, M_feat:] = 0.0
+    y_te = (rng.random(N_te) < 1.0 / (1.0 + np.exp(-(1.8 * F_te[:, 0] - 1.5 * F_te[:, 1])))).astype(np.float64)
+    F_te[:, 2] += -2.5 * y_te
+    F_te[:, 3] += 2.5 * y_te
+
+    # Without confounder_cols: formatting shortcuts hijack Layer 1 and collapse unseen-domain AUC!
+    m_naive = ag.layer_cake_fit_binary(F_tr[:, :M_feat], y_tr, max_layers=4, n_null=39, seed=1)
+    auc_naive = roc_auc_score(y_te, m_naive["predict_logits"](F_te[:, :M_feat]))
+    assert auc_naive < 0.45, f"Expected naive domain-confounded model to fail (<0.45), got {auc_naive:.3f}"
+
+    # With confounder_cols (both forward & backtrack=True): isolates domain-invariant signal!
+    conf_cols = list(range(M_feat, M_feat + 4))
+    for bt in (False, True):
+        m_fix = ag.layer_cake_fit_binary(
+            F_tr, y_tr, confounder_cols=conf_cols, backtrack=bt, max_layers=4, n_null=39, seed=1,
+        )
+        assert {0, 1}.issubset(set(m_fix["discovered_ids"])), f"bt={bt} missed invariant features: {m_fix['discovered_ids']}"
+        assert 2 not in m_fix["discovered_ids"] and 3 not in m_fix["discovered_ids"], (
+            f"bt={bt} leaked domain shortcuts: {m_fix['discovered_ids']}"
+        )
+        auc_fix = roc_auc_score(y_te, m_fix["predict_logits"](F_te, include_confounders=False))
+        assert auc_fix > 0.85, f"bt={bt} expected unseen-domain AUC > 0.85, got {auc_fix:.3f}"
 
 
 def test_binary_allow_interactions_and_confounder_cols():
