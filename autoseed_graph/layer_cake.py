@@ -1458,7 +1458,11 @@ def _layer_cake_fit_binary_backtrack(
                 bi = int(np.argmax(scr_i["net_bits"]))
                 if float(scr_i["net_bits"][bi]) > 0.0:
                     a, bp = cand_pairs[bi]
-                    sp = dict(kind="bilinear_pair", pair=(a, bp), key=f"bilinear_pair:{a},{bp}")
+                    nl_c0_i, nl_s_i = _infer_poly_saturation_params(Z_tr)
+                    sp = dict(
+                        kind="bilinear_pair", pair=(a, bp), key=f"bilinear_pair:{a},{bp}",
+                        nl_c0=float(nl_c0_i), nl_s=float(nl_s_i),
+                    )
                     col_tr = _eval_rep_spec(sp, Z_tr)
                     col_va = _eval_rep_spec(sp, Z_va) if (has_va and Z_va is not None) else None
                     new_id = F_tr_aug.shape[1]
@@ -1804,6 +1808,7 @@ def layer_cake_fit_binary(
     mu_orig = np.mean(F_tr, axis=0) if M > 0 else np.zeros(0, dtype=np.float64)
     sd_orig = np.std(F_tr, axis=0) if M > 0 else np.zeros(0, dtype=np.float64)
     sd_orig = np.where(sd_orig > 1e-8, sd_orig, 1.0)
+    nl_c0_bin, nl_s_bin = 3.5, 1.5
     if allow_interactions and M >= 2:
         # Pool: all discovered linear active_ids + top residual-score / variance cols up to 24
         pool_set = [i for i in active_ids if i not in conf_set]
@@ -1823,8 +1828,13 @@ def layer_cake_fit_binary(
                     break
         cand_pairs = [(pool_set[i], pool_set[j]) for i in range(len(pool_set)) for j in range(i + 1, len(pool_set))]
         if cand_pairs:
-            Fs_tr = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
-            Fs_va = ((F_va - mu_orig[None, :]) / sd_orig[None, :]) if (F_va is not None and y_va is not None) else None
+            Fs_tr_raw = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
+            nl_c0_bin, nl_s_bin = _infer_poly_saturation_params(Fs_tr_raw)
+            Fs_tr = _soft_saturate_poly(Fs_tr_raw, nl_c0_bin, nl_s_bin)
+            Fs_va = (
+                _soft_saturate_poly((F_va - mu_orig[None, :]) / sd_orig[None, :], nl_c0_bin, nl_s_bin)
+                if (F_va is not None and y_va is not None) else None
+            )
             P_tr = np.column_stack([Fs_tr[:, a] * Fs_tr[:, bp] for a, bp in cand_pairs])
             P_va = np.column_stack([Fs_va[:, a] * Fs_va[:, bp] for a, bp in cand_pairs]) if Fs_va is not None else None
             pair_rb = np.full(len(cand_pairs), math.log2(max(2, len(cand_pairs))) + 5.0, dtype=np.float64)
@@ -1901,7 +1911,9 @@ def layer_cake_fit_binary(
                     out_lg = out_lg + Fn[:, [active_ids[j] for j in keep_p]] @ w[keep_p]
         if interaction_pairs:
             for (a, bp), wi in zip(interaction_pairs, interaction_weights):
-                out_lg = out_lg + float(wi) * ((Fn[:, a] - mu_orig[a]) / sd_orig[a]) * ((Fn[:, bp] - mu_orig[bp]) / sd_orig[bp])
+                za = _soft_saturate_poly((Fn[:, a] - mu_orig[a]) / sd_orig[a], nl_c0_bin, nl_s_bin)
+                zb = _soft_saturate_poly((Fn[:, bp] - mu_orig[bp]) / sd_orig[bp], nl_c0_bin, nl_s_bin)
+                out_lg = out_lg + float(wi) * za * zb
         return out_lg
 
     return dict(
@@ -2549,6 +2561,37 @@ def _screen_suppressor_pairs_gaussian(
     return None
 
 
+def _soft_saturate_poly(Z: np.ndarray, c0: float, s: float) -> np.ndarray:
+    """C1-smooth piecewise identity-then-tanh saturation for unbounded polynomial/radial terms.
+
+    Exact identity `f(z) = z` for `|z| <= c0` (zero distortion on normal Gaussian bulk),
+    smoothly saturating toward `+/-(c0 + s)` for `|z| > c0` so heavy-tailed / OOD covariates
+    (e.g. AlphaFold pLDDT `Z = -10.74`) cannot explode `Z^2` or `Z_a * Z_b` OOD.
+    """
+    if c0 <= 0.0 or s <= 0.0:
+        return Z
+    az = np.abs(Z)
+    excess = np.maximum(0.0, az - float(c0))
+    return np.where(az <= float(c0), Z, np.sign(Z) * (float(c0) + float(s) * np.tanh(excess / float(s))))
+
+
+def _infer_poly_saturation_params(Z_tr: np.ndarray) -> Tuple[float, float]:
+    """Infer `(c0, s)` strictly from training `Z_tr` (zero test leakage):
+      - Heavy-tailed training covariates (`max |Z_tr| > 6.0` or `q99.5(|Z_tr|) > 4.0`):
+        `(c0=2.2, s=1.3)` -> exact on `[-2.2, 2.2]`, smooth cap at `+/-3.5`.
+      - Normal light-tailed covariates:
+        `(c0=3.5, s=1.5)` -> exact on `[-3.5, 3.5]`, smooth outer safety cap at `+/-5.0`.
+    """
+    if Z_tr.size == 0:
+        return 3.5, 1.5
+    az = np.abs(Z_tr)
+    max_z = float(np.max(az))
+    q995 = float(np.quantile(az, 0.995))
+    if max_z > 6.0 or q995 > 4.0:
+        return 2.2, 1.3
+    return 3.5, 1.5
+
+
 def _eval_rep_spec(spec: Dict[str, object], Z: np.ndarray) -> np.ndarray:
     """Evaluate a proposed representation feature on standardized input ``Z``."""
     kind = spec["kind"]
@@ -2560,22 +2603,30 @@ def _eval_rep_spec(spec: Dict[str, object], Z: np.ndarray) -> np.ndarray:
         val = Z[:, j] - (Z @ Vr) @ Vr[j]
         sc = float(spec.get("scale", 1.0))
         return val * sc if sc != 1.0 else val
+    # Smooth tail saturation ONLY on unbounded polynomial/radial branches (linear/PC/step/gate exact!)
+    if "nl_cap" in spec and spec["nl_cap"] is not None and float(spec["nl_cap"]) > 0.0:
+        cap = float(spec["nl_cap"])
+        Z_nl = cap * np.tanh(Z / cap)
+    elif "nl_c0" in spec and "nl_s" in spec:
+        Z_nl = _soft_saturate_poly(Z, float(spec["nl_c0"]), float(spec["nl_s"]))
+    else:
+        Z_nl = _soft_saturate_poly(Z, 3.5, 1.5)
     if kind == "quad_diag":
-        return Z[:, int(spec["feat"])] ** 2
+        return Z_nl[:, int(spec["feat"])] ** 2
     if kind == "radial_norm":
         idx = spec["feats"]
-        return np.sum(Z[:, idx] ** 2, axis=1) / math.sqrt(float(len(idx)))
+        return np.sum(Z_nl[:, idx] ** 2, axis=1) / math.sqrt(float(len(idx)))
     if kind == "radial_step":
         idx = spec["feats"]
         r2 = np.sum(Z[:, idx] ** 2, axis=1)
         return (r2 > float(spec["thresh"])).astype(np.float64)
     if kind == "bilinear_pair":
         a, b = spec["pair"]
-        return Z[:, int(a)] * Z[:, int(b)]
+        return Z_nl[:, int(a)] * Z_nl[:, int(b)]
     if kind == "quad_subspace":
-        return (Z[:, spec["feats"]] @ spec["weights"]) ** 2
+        return (Z_nl[:, spec["feats"]] @ spec["weights"]) ** 2
     if kind == "bilinear_subspace":
-        return (Z[:, spec["feats_a"]] @ spec["weights_a"]) * (Z[:, spec["feats_b"]] @ spec["weights_b"])
+        return (Z_nl[:, spec["feats_a"]] @ spec["weights_a"]) * (Z_nl[:, spec["feats_b"]] @ spec["weights_b"])
     if kind == "regime_gate":
         g = int(spec["gate_feat"])
         return np.where(Z[:, g] >= 0.0, 1.0, -1.0) * (Z[:, spec["feats_b"]] @ spec["weights_b"])
@@ -2655,14 +2706,19 @@ def _propose_hessian_candidates(
         return []
     rs = rc / r_sd
 
+    # Infer C1-smooth piecewise saturation strictly from training Z_tr so heavy-tailed
+    # covariates (e.g. Z = -10.74) cannot hijack the residual Hessian OR explode OOD!
+    nl_c0, nl_s = _infer_poly_saturation_params(Z_tr)
+    Z_sat = _soft_saturate_poly(Z_tr, nl_c0, nl_s)
+
     if M <= max_sub_feats:
         col_map = np.arange(M, dtype=np.int64)
-        Zs = Z_tr
+        Zs = Z_sat
     else:
-        s2 = np.abs((rs ** 2 - 1.0) @ (Z_tr ** 2)) / float(N)
-        s1 = np.abs(rs @ (Z_tr ** 2)) / float(N)
+        s2 = np.abs((rs ** 2 - 1.0) @ (Z_sat ** 2)) / float(N)
+        s1 = np.abs(rs @ (Z_sat ** 2)) / float(N)
         col_map = np.argsort(-(s1 + 0.5 * s2))[:max_sub_feats]
-        Zs = Z_tr[:, col_map]
+        Zs = Z_sat[:, col_map]
     P = len(col_map)
 
     H_obs = (Zs.T * rs[None, :]) @ Zs / float(N)
@@ -2712,7 +2768,7 @@ def _propose_hessian_candidates(
             if len(feats) >= 2:
                 key = f"radial_norm:{feats}"
                 if key not in used_specs:
-                    cands.append(dict(kind="radial_norm", feats=feats, key=key))
+                    cands.append(dict(kind="radial_norm", feats=feats, nl_c0=nl_c0, nl_s=nl_s, key=key))
                 r2_vals = np.sum(Z_tr[:, feats] ** 2, axis=1)
                 best_thr, best_cor = float(np.median(r2_vals)), -1.0
                 for q in (0.25, 0.35, 0.50, 0.65, 0.75):
@@ -2729,7 +2785,7 @@ def _propose_hessian_candidates(
             top_d = int(col_map[sig_d[int(np.argmax(np.abs(diag_obs[sig_d])))]])
             key_1 = f"quad_diag:{top_d}"
             if key_1 not in used_specs:
-                cands.append(dict(kind="quad_diag", feat=top_d, key=key_1))
+                cands.append(dict(kind="quad_diag", feat=top_d, nl_c0=nl_c0, nl_s=nl_s, key=key_1))
 
     # 2. Sparse off-diagonal bilinear pair (XOR)
     abs_off = np.abs(H_off)
@@ -2738,7 +2794,7 @@ def _propose_hessian_candidates(
         a, b = min(int(col_map[ai]), int(col_map[bi])), max(int(col_map[ai]), int(col_map[bi]))
         key_p = f"bilinear_pair:{a},{b}"
         if key_p not in used_specs:
-            cands.append(dict(kind="bilinear_pair", pair=(a, b), key=key_p))
+            cands.append(dict(kind="bilinear_pair", pair=(a, b), nl_c0=nl_c0, nl_s=nl_s, key=key_p))
 
     # 3. Spectral rank-1 quadratic OR indefinite bilinear / regime-gated subspace
     if spec_obs > thr_spec:
@@ -2763,7 +2819,7 @@ def _propose_hessian_candidates(
         if len(f_q) >= 2:
             key_q = f"quad_subspace:{f_q}"
             if key_q not in used_specs:
-                cands.append(dict(kind="quad_subspace", feats=f_q, weights=w_q, key=key_q))
+                cands.append(dict(kind="quad_subspace", feats=f_q, weights=w_q, nl_c0=nl_c0, nl_s=nl_s, key=key_q))
 
         if l_max > 0.65 * thr_spec and (-l_min) > 0.65 * thr_spec:
             ratio = min(l_max, -l_min) / max(l_max, -l_min, 1e-12)
@@ -2783,7 +2839,7 @@ def _propose_hessian_candidates(
                 if fa and fb:
                     key_b = f"bilinear_subspace:{fa}:{fb}"
                     if key_b not in used_specs:
-                        cands.append(dict(kind="bilinear_subspace", feats_a=fa, weights_a=wa, feats_b=fb, weights_b=wb, key=key_b))
+                        cands.append(dict(kind="bilinear_subspace", feats_a=fa, weights_a=wa, feats_b=fb, weights_b=wb, nl_c0=nl_c0, nl_s=nl_s, key=key_b))
                     if len(fa) == 1 and len(fb) >= 2:
                         key_g = f"regime_gate:{fa[0]}:{fb}"
                         if key_g not in used_specs:

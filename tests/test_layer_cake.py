@@ -1056,6 +1056,51 @@ def test_multiclass_confounder_cols_and_predict_logits_parity():
     assert float(np.mean(np.argmax(lg_without, axis=1) == y_tr)) > 0.70
 
 
+def test_layer_cake_heavy_tail_no_quadratic_blowup():
+    """Verify C1-smooth piecewise saturation in `_eval_rep_spec`:
+      1. Exact zero distortion on normal Gaussian bulk (|Z| <= 3.5);
+      2. Eliminates OOD quadratic/bilinear explosion on heavy-tailed covariates (Z = -10.74)."""
+    from autoseed_graph.layer_cake import _eval_rep_spec, _soft_saturate_poly
+
+    # 1. Exact identity on normal Gaussian bulk |Z| <= 3.5
+    z_clean = np.array([[-3.5, -2.0, 0.0, 2.0, 3.5]])
+    assert np.allclose(_soft_saturate_poly(z_clean, 3.5, 1.5), z_clean, atol=1e-12)
+    # Extreme OOD excursion Z = -10.74 smoothly saturates at -5.0 (or -3.5 in heavy-tail regime)
+    assert abs(float(_soft_saturate_poly(np.array([-10.74]), 3.5, 1.5)[0])) <= 5.01
+    assert abs(float(_soft_saturate_poly(np.array([-10.74]), 2.2, 1.3)[0])) <= 3.51
+    # Linear / PC features remain completely exact (untouched by nl saturation!)
+    Z_ext = np.array([[-10.74, 2.0]])
+    pc_val = _eval_rep_spec({"kind": "pc_factor", "vec": np.array([1.0, 0.0])}, Z_ext)
+    assert abs(float(pc_val[0]) - (-10.74)) < 1e-12
+
+    # 2. End-to-end heavy-tail regression (one covariate with AlphaFold-pLDDT-like left tail Z ~ -10.7)
+    rng = np.random.default_rng(20260)
+    def _mk_ht(N, extreme_tail=False):
+        F = rng.standard_normal((N, 12))
+        # Feature 0: heavy left tail (like pLDDT) with mild saturating quadratic effect
+        F[:, 0] = rng.standard_normal(N)
+        n_tail = max(4, N // 40)
+        F[:n_tail, 0] = -8.5 - rng.exponential(1.5, size=n_tail) if extreme_tail else (-6.5 - rng.exponential(1.0, size=n_tail))
+        z0_eff = np.clip(F[:, 0], -3.0, 3.0)
+        y = 1.8 * F[:, 1] - 1.2 * F[:, 2] + 0.6 * (z0_eff ** 2) + 0.35 * rng.standard_normal(N)
+        return F, y
+
+    F_tr, y_tr = _mk_ht(360, extreme_tail=False)
+    F_va, y_va = _mk_ht(140, extreme_tail=False)
+    F_te, y_te = _mk_ht(240, extreme_tail=True)
+
+    res = ag.layer_cake_fit_gaussian(
+        F_tr, y_tr, F_va, y_va, backtrack=True, propose_representations=True, max_layers=5, seed=21,
+    )
+    preds = res["predict"](F_te)
+    r2 = 1.0 - float(np.sum((y_te - preds) ** 2)) / max(float(np.sum((y_te - np.mean(y_te)) ** 2)), 1e-12)
+    q99 = float(np.quantile(np.abs(y_te - preds), 0.99))
+    assert np.all(np.isfinite(preds)) and float(np.max(np.abs(preds))) < 25.0
+    assert r2 > 0.70, f"Heavy-tail Layer-Cake OOD R2 collapsed: {r2:.3f} (q99={q99:.2f})"
+    assert q99 < 4.5, f"Heavy-tail Layer-Cake OOD q99 blew up: {q99:.2f}"
+
+
+
 def test_soft_floor_predict_callable_and_confounder_ids_parity():
     """Verify soft_floor=True exposes predict/predict_logits, confounder_ids, and discovered_ids
     in BOTH active EB fits and null-floor early returns without altering linear predictions."""
