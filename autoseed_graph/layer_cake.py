@@ -610,6 +610,24 @@ def _fit_soft_floor_binary(
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
+
+    # Exact conformal / Kraft null gate: prevent soft_floor from fitting 256 features on pure noise!
+    single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
+    if val_mode_used == "holdout" and F_va is not None and y_va is not None:
+        null_bits = _nll_bits_binary(np.full(len(y_va), b0, dtype=np.float64), y_va)
+    elif val_mode_used == "loo":
+        null_bits = _loo_bits_binary_logistic(F_tr, y_tr, [], np.zeros(0, dtype=np.float64), b0, l2_reg)
+    elif val_mode_used == "kfold":
+        null_bits = _kfold_bits_binary_logistic(F_tr, y_tr, [], l2_reg, seed=seed)
+    else:
+        null_bits = math.inf
+        if not single_rejected:
+            return dict(
+                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+            )
+
     X_sub = F_tr[:, cand_ids]
     mu = np.mean(X_sub, axis=0)
     sd = np.std(X_sub, axis=0)
@@ -643,6 +661,16 @@ def _fit_soft_floor_binary(
             if vb < best_bits:
                 best_bits = vb
                 best_pack = (gamma, l2_c, scale_sub, w_eb, b_eb)
+
+    if math.isfinite(null_bits):
+        n_grid = max(1, len(gamma_grid) * len(l2_grid))
+        req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
+        if (null_bits - best_bits) <= req_gain:
+            return dict(
+                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+            )
 
     best_gamma, best_l2, best_scale, best_w_eb, best_b_eb = best_pack
     w_out = best_w_eb * (best_scale / sd)
@@ -716,6 +744,22 @@ def _fit_soft_floor_gaussian(
             n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
+
+    # Exact conformal / Kraft null gate: prevent Gaussian soft_floor from fitting M noise features!
+    single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
+    if val_mode_used == "holdout" and F_va is not None and y_va is not None:
+        null_bits = _nll_bits_gaussian(np.full(len(y_va), b0, dtype=np.float64), np.asarray(y_va, dtype=np.float64))
+    elif val_mode_used == "loo":
+        null_bits = _loo_bits_gaussian_ridge(F_tr, y_tr, [], l2_reg)
+    else:
+        null_bits = math.inf
+        if not single_rejected:
+            return dict(
+                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+            )
+
     X_sub = F_tr[:, cand_ids]
     mu = np.mean(X_sub, axis=0)
     sd = np.std(X_sub, axis=0)
@@ -749,6 +793,16 @@ def _fit_soft_floor_gaussian(
             if vb < best_bits:
                 best_bits = vb
                 best_pack = (gamma, l2_c, scale_sub, X_eb, w_eb, b_eb)
+
+    if math.isfinite(null_bits):
+        n_grid = max(1, len(gamma_grid) * len(l2_grid))
+        req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
+        if (null_bits - best_bits) <= req_gain:
+            return dict(
+                active_ids=[], weights=np.zeros(0, dtype=np.float64), bias=float(b0),
+                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
+                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+            )
 
     best_gamma, best_l2, best_scale, best_X_eb, best_w_eb, best_b_eb = best_pack
     if best_w_eb is None:
@@ -1085,6 +1139,8 @@ def layer_cake_fit_binary(
     hypersphere_compress: bool = True,
     backtrack: bool = False,
     max_lookahead: int = 1,
+    allow_interactions: bool = False,
+    confounder_cols: Optional[Sequence[int]] = None,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Fits a clean Layer-Cake CMI model for binary classification/detection.
@@ -1156,16 +1212,29 @@ def layer_cake_fit_binary(
             max_lookahead, seed,
         )
 
-    active_ids: List[int] = []
-    w = np.zeros(0, dtype=np.float64)
-    b = b0
-    lg_tr = np.full(N_tr, b0, dtype=np.float64)
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
+
+    active_ids: List[int] = list(conf_ids)
+    if active_ids:
+        w, b = _solve_binary_logistic(F_tr, y_tr, active_ids, l2_reg=l2_reg)
+        lg_tr = F_tr[:, active_ids] @ w + b
+    else:
+        w = np.zeros(0, dtype=np.float64)
+        b = b0
+        lg_tr = np.full(N_tr, b0, dtype=np.float64)
     if val_mode_used == "holdout":
-        best_va_bits = _nll_bits_binary(np.full(len(y_va), b0), y_va)
+        lg_va0 = (F_va[:, active_ids] @ w + b) if active_ids else np.full(len(y_va), b0)
+        best_va_bits = _nll_bits_binary(lg_va0, y_va)
     elif val_mode_used == "loo":
-        best_va_bits = _loo_bits_binary_logistic(F_tr, y_tr, [], w, b0, l2_reg)
+        best_va_bits = _loo_bits_binary_logistic(F_tr, y_tr, active_ids, w, b, l2_reg)
     elif val_mode_used == "kfold":
-        best_va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, [], l2_reg, seed=seed)
+        best_va_bits = _kfold_bits_binary_logistic(F_tr, y_tr, active_ids, l2_reg, seed=seed)
     else:
         best_va_bits = math.inf
 
@@ -1212,8 +1281,8 @@ def layer_cake_fit_binary(
         )
 
         n_pruned = 0
-        if joint_solve and prune_tol > 0.0 and len(cand_ids) > per_layer_k:
-            keep = [j for j in range(len(cand_ids)) if abs(cand_w[j]) >= prune_tol]
+        if joint_solve and prune_tol > 0.0 and len(cand_ids) > max(per_layer_k, len(conf_ids) + 1):
+            keep = [j for j in range(len(cand_ids)) if (cand_ids[j] in conf_set) or (abs(cand_w[j]) >= prune_tol)]
             n_pruned = len(cand_ids) - len(keep)
             if n_pruned > 0 and keep:
                 cand_ids = [cand_ids[j] for j in keep]
@@ -1250,15 +1319,117 @@ def layer_cake_fit_binary(
         ))
 
     n_hs_zeroed = 0
-    if hypersphere_compress and joint_solve and len(active_ids) >= 2:
+    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2 and not conf_ids:
         active_ids, w, b, n_hs_zeroed = _hypersphere_compress_readout_binary(
             F_tr, y_tr, active_ids, w, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
         )
+
+    # Optional bounded pairwise interaction layers (recovers pure XOR & epistatic pairs in binary!)
+    interaction_pairs: List[Tuple[int, int]] = []
+    interaction_weights = np.zeros(0, dtype=np.float64)
+    mu_orig = np.mean(F_tr, axis=0) if M > 0 else np.zeros(0, dtype=np.float64)
+    sd_orig = np.std(F_tr, axis=0) if M > 0 else np.zeros(0, dtype=np.float64)
+    sd_orig = np.where(sd_orig > 1e-8, sd_orig, 1.0)
+    if allow_interactions and M >= 2:
+        # Pool: all discovered linear active_ids + top residual-score / variance cols up to 24
+        pool_set = [i for i in active_ids if i not in conf_set]
+        if len(pool_set) < min(24, M):
+            p_cur = _sigmoid(lg_tr)
+            r_cur = y_tr - p_cur
+            # Score both linear correlation and squared-feature correlation so pure XOR dims enter pool!
+            Fs = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
+            s_lin = np.abs(r_cur @ Fs)
+            s_var = np.std(F_tr, axis=0)
+            # Prioritize all columns if M <= 28, otherwise top linear + top variance
+            order_p = list(range(M)) if M <= 28 else list(np.argsort(-(s_lin + 0.05 * s_var)))
+            for ci in order_p:
+                if ci not in conf_set and ci not in pool_set:
+                    pool_set.append(int(ci))
+                if len(pool_set) >= min(24, M):
+                    break
+        cand_pairs = [(pool_set[i], pool_set[j]) for i in range(len(pool_set)) for j in range(i + 1, len(pool_set))]
+        if cand_pairs:
+            Fs_tr = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
+            Fs_va = ((F_va - mu_orig[None, :]) / sd_orig[None, :]) if (F_va is not None and y_va is not None) else None
+            P_tr = np.column_stack([Fs_tr[:, a] * Fs_tr[:, bp] for a, bp in cand_pairs])
+            P_va = np.column_stack([Fs_va[:, a] * Fs_va[:, bp] for a, bp in cand_pairs]) if Fs_va is not None else None
+            pair_rb = np.full(len(cand_pairs), math.log2(max(2, len(cand_pairs))) + 5.0, dtype=np.float64)
+            F_tr_aug = np.hstack([F_tr, P_tr])
+            F_va_aug = np.hstack([F_va, P_va]) if (F_va is not None and P_va is not None) else None
+            picked_pair_local: Set[int] = set()
+            aug_ids = list(active_ids)
+            for inter_l in range(1, 3):
+                rtax_i = 2.5 + _kraft_round_tax(len(history) + inter_l, use_kraft_round_tax)
+                scr_i = cmi_screen_binary(
+                    lg_tr, P_tr, y_tr, picked_pair_local, rule_bits=pair_rb,
+                    n_null=n_null, alpha=alpha, round_tax_bits=rtax_i,
+                    threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 521 * inter_l,
+                )
+                net_i = scr_i["net_bits"]
+                ord_i = np.argsort(-net_i)
+                new_p: List[int] = []
+                for pi in ord_i:
+                    pi = int(pi)
+                    if pi in picked_pair_local or net_i[pi] <= 0.0:
+                        break
+                    new_p.append(pi)
+                    if len(new_p) >= min(4, per_layer_k):
+                        break
+                if not new_p:
+                    break
+                cand_aug = aug_ids + [M + pi for pi in new_p]
+                cw, cb = _solve_binary_logistic(F_tr_aug, y_tr, cand_aug, l2_reg=l2_reg)
+                va_i = math.inf
+                if val_mode_used == "holdout" and F_va_aug is not None and y_va is not None:
+                    va_i = _nll_bits_binary(F_va_aug[:, cand_aug] @ cw + cb, y_va)
+                elif val_mode_used == "loo":
+                    va_i = _loo_bits_binary_logistic(F_tr_aug, y_tr, cand_aug, cw, cb, l2_reg)
+                elif val_mode_used == "kfold":
+                    va_i = _kfold_bits_binary_logistic(F_tr_aug, y_tr, cand_aug, l2_reg, seed=seed + 521 * inter_l)
+                if val_mode_used != "none" and va_i >= best_va_bits - max(min_val_gain_bits, 0.5):
+                    break
+                aug_ids, w_aug, b = cand_aug, cw, cb
+                best_va_bits = va_i if math.isfinite(va_i) else best_va_bits
+                lg_tr = F_tr_aug[:, aug_ids] @ w_aug + b
+                for pi in new_p:
+                    picked_pair_local.add(pi)
+                # Split linear vs interaction weights cleanly
+                lin_pos = [k for k, cid in enumerate(aug_ids) if cid < M]
+                int_pos = [k for k, cid in enumerate(aug_ids) if cid >= M]
+                active_ids = [aug_ids[k] for k in lin_pos]
+                w = w_aug[lin_pos] if lin_pos else np.zeros(0, dtype=np.float64)
+                interaction_pairs = [cand_pairs[aug_ids[k] - M] for k in int_pos]
+                interaction_weights = w_aug[int_pos] if int_pos else np.zeros(0, dtype=np.float64)
+                history.append(dict(
+                    layer=len(history) + 1,
+                    n_active=len(active_ids) + len(interaction_pairs),
+                    n_pruned=0,
+                    floor_bits=round(float(scr_i["floor_bits"]), 3),
+                    round_tax_bits=round(float(rtax_i), 3),
+                    top_cmi_bits=round(float(scr_i["cmi_bits"][new_p[0]]), 3),
+                    val_bits=round(va_i, 2) if math.isfinite(va_i) else None,
+                    interaction_pairs=[cand_pairs[pi] for pi in new_p],
+                ))
+
+    def _predict_logits_binary(F_new: np.ndarray) -> np.ndarray:
+        Fn = np.asarray(F_new, dtype=np.float64)
+        out_lg = np.full(len(Fn), float(b), dtype=np.float64)
+        if active_ids:
+            out_lg = out_lg + Fn[:, active_ids] @ w
+        if interaction_pairs:
+            for (a, bp), wi in zip(interaction_pairs, interaction_weights):
+                out_lg = out_lg + float(wi) * ((Fn[:, a] - mu_orig[a]) / sd_orig[a]) * ((Fn[:, bp] - mu_orig[bp]) / sd_orig[bp])
+        return out_lg
 
     return dict(
         active_ids=active_ids,
         weights=w,
         bias=float(b),
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in active_ids if i not in conf_set],
+        interaction_pairs=interaction_pairs,
+        interaction_weights=interaction_weights,
+        predict_logits=_predict_logits_binary,
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
         val_mode_used=val_mode_used,
@@ -1320,6 +1491,107 @@ def _solve_multiclass_softmax(
     return np.vstack([prev_W, opt.x.reshape(K, C)]), prev_b.copy()
 
 
+def _loo_bits_multiclass_softmax(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    n_classes: int,
+    active_ids: Sequence[int],
+    W: np.ndarray,
+    b: np.ndarray,
+    l2_reg: float,
+) -> float:
+    """Analytical 1-step Newton Hat-matrix LOO NLL (bits) for L2-regularized multiclass softmax."""
+    N = len(y_tr)
+    C = int(n_classes)
+    if not active_ids:
+        counts = np.bincount(y_tr, minlength=C).astype(np.float64)
+        ar = np.arange(N)
+        # Exact leave-one-out Dirichlet-smoothed class frequency
+        nll = 0.0
+        for c in range(C):
+            n_c = int(counts[c])
+            if n_c > 0:
+                p_loo = (max(0.0, float(n_c - 1)) + 0.5) / (float(N - 1) + 0.5 * C)
+                nll += float(n_c) * (-math.log2(max(p_loo, 1e-12)))
+        return float(nll)
+
+    X = F_tr[:, active_ids]
+    K = X.shape[1]
+    Xa = np.hstack([X, np.ones((N, 1), dtype=np.float64)])
+    lg = X @ W + b[None, :]
+    p = _softmax(lg)
+    Y_oh = np.zeros((N, C), dtype=np.float64)
+    Y_oh[np.arange(N), y_tr] = 1.0
+    reg_mat = np.diag([float(N) * float(l2_reg)] * K + [1e-6])
+
+    lg_loo = lg.copy()
+    for c in range(C):
+        vc = np.maximum(p[:, c] * (1.0 - p[:, c]), 1e-6)
+        Hc = (Xa.T * vc[None, :]) @ Xa + reg_mat
+        try:
+            Hinv = np.linalg.inv(Hc)
+        except np.linalg.LinAlgError:
+            Hinv = np.linalg.pinv(Hc)
+        # Per-sample leverage h_ic = v_ic * x_i^T H_c^{-1} x_i
+        h_ic = np.clip(vc * np.sum((Xa @ Hinv) * Xa, axis=1), 0.0, 0.95)
+        r_ic = Y_oh[:, c] - p[:, c]
+        lg_loo[:, c] = lg[:, c] - (h_ic / (1.0 - h_ic)) * (r_ic / vc)
+    return _nll_bits_multiclass(lg_loo, y_tr)
+
+
+def _hypersphere_compress_readout_multiclass(
+    F_tr: np.ndarray,
+    y_tr: np.ndarray,
+    n_classes: int,
+    active_ids: List[int],
+    W: np.ndarray,
+    b: np.ndarray,
+    l2_reg: float,
+    F_va: Optional[np.ndarray],
+    y_va: Optional[np.ndarray],
+    alpha: float,
+    val_mode_used: str = "none",
+) -> Tuple[List[int], np.ndarray, np.ndarray, int]:
+    """Post-Layer-Cake conformal hypersphere compression of multiclass readout weights W: (K, C)."""
+    if len(active_ids) < 2:
+        return active_ids, W, b, 0
+    X = F_tr[:, active_ids]
+    N, K = X.shape
+    C = int(n_classes)
+    p = _softmax(X @ W + b[None, :])
+    se_mat = np.zeros((K, C), dtype=np.float64)
+    for c in range(C):
+        vc = p[:, c] * (1.0 - p[:, c])
+        Hc = (X.T * vc[None, :]) @ X + (float(N) * l2_reg + 1e-6) * np.eye(K)
+        try:
+            se_mat[:, c] = np.sqrt(np.maximum(np.diag(np.linalg.inv(Hc)), 1e-12))
+        except np.linalg.LinAlgError:
+            return active_ids, W, b, 0
+    comp = compress_feature_hypersphere(W, se=se_mat, alpha=alpha, mode="l1_soft")
+    n_zeroed = int(comp["n_zeroed"])
+    if n_zeroed == 0:
+        return active_ids, W, b, 0
+    W_cand = comp["compressed"]
+    keep_rows = [j for j in range(K) if np.any(np.abs(W_cand[j]) > 0.0)]
+    if not keep_rows:
+        return active_ids, W, b, 0
+    cand_ids = [active_ids[j] for j in keep_rows]
+    W_new = W_cand[keep_rows]
+    # Re-center bias on train, then gate on Val/LOO Two-Part MDL (each deleted entry saves >= 1.5 bits)
+    if val_mode_used == "holdout" and F_va is not None and y_va is not None:
+        yv = np.asarray(y_va, dtype=np.int64)
+        orig_bits = _nll_bits_multiclass(F_va[:, active_ids] @ W + b[None, :], yv)
+        new_bits = _nll_bits_multiclass(F_va[:, cand_ids] @ W_new + b[None, :], yv)
+        if new_bits > orig_bits + 1.5 * float(n_zeroed):
+            return active_ids, W, b, 0
+    elif val_mode_used == "loo":
+        orig_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, active_ids, W, b, l2_reg)
+        new_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, cand_ids, W_new, b, l2_reg)
+        if new_bits > orig_bits + 1.5 * float(n_zeroed):
+            return active_ids, W, b, 0
+    return cand_ids, W_new, b, n_zeroed
+
+
 def layer_cake_fit_multiclass(
     F_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -1339,17 +1611,23 @@ def layer_cake_fit_multiclass(
     use_kraft_round_tax: bool = True,
     threshold_mode: str = "max",
     null_mode: str = "model_score",
+    val_mode: str = "auto",
+    hypersphere_compress: bool = True,
+    confounder_cols: Optional[Sequence[int]] = None,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Pooled multiclass softmax Layer-Cake CMI model for shared features ``F_tr: (N, M)``.
 
     Pools Fisher information across all ``C`` classes in ``cmi_screen_multiclass`` (avoiding
     rare-class OvR underpowering) with calibrated conditional score null (``null_mode='model_score'``),
-    telescoping Kraft round tax, Joint Softmax Back-Solve, explaining-away pruning, and strict
-    validation NLL stopping.
+    telescoping Kraft round tax, Joint Softmax Back-Solve, explaining-away pruning, analytical
+    Newton-LOO validation (``val_mode='auto'|'loo'``), conformal hypersphere weight compression
+    (``hypersphere_compress=True``), and optional protected ``confounder_cols``.
     """
     if min_val_gain_bits < 0.0:
         raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
+    if val_mode not in ("auto", "loo", "none"):
+        raise ValueError(f"Unknown val_mode={val_mode!r}; expected 'auto', 'loo', or 'none'.")
 
     F_tr = np.asarray(F_tr, dtype=np.float64)
     y_tr = np.asarray(y_tr, dtype=np.int64)
@@ -1360,15 +1638,38 @@ def layer_cake_fit_multiclass(
     b0 = np.log(p0)
     b0 -= np.mean(b0)
 
-    active_ids: List[int] = []
-    W = np.zeros((0, C), dtype=np.float64)
-    b = b0.copy()
-    lg_tr = np.broadcast_to(b[None, :], (N_tr, C)).copy()
-    best_va_bits = (
-        _nll_bits_multiclass(np.broadcast_to(b[None, :], (len(y_va), C)), np.asarray(y_va, dtype=np.int64))
-        if (F_va is not None and y_va is not None)
-        else math.inf
-    )
+    if F_va is not None and y_va is not None:
+        val_mode_used = "holdout"
+    elif val_mode == "auto":
+        val_mode_used = "loo" if N_tr < 150 else "none"
+    else:
+        val_mode_used = val_mode
+
+    conf_ids: List[int] = []
+    if confounder_cols is not None:
+        for cid in confounder_cols:
+            ci = int(cid)
+            if 0 <= ci < M and ci not in conf_ids:
+                conf_ids.append(ci)
+    conf_set = set(conf_ids)
+
+    active_ids: List[int] = list(conf_ids)
+    if active_ids:
+        W, b = _solve_multiclass_softmax(F_tr, y_tr, C, active_ids, l2_reg=l2_reg)
+        lg_tr = F_tr[:, active_ids] @ W + b[None, :]
+    else:
+        W = np.zeros((0, C), dtype=np.float64)
+        b = b0.copy()
+        lg_tr = np.broadcast_to(b[None, :], (N_tr, C)).copy()
+
+    if val_mode_used == "holdout":
+        yv_i = np.asarray(y_va, dtype=np.int64)
+        lg_va0 = (F_va[:, active_ids] @ W + b[None, :]) if active_ids else np.broadcast_to(b[None, :], (len(yv_i), C))
+        best_va_bits = _nll_bits_multiclass(lg_va0, yv_i)
+    elif val_mode_used == "loo":
+        best_va_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, active_ids, W, b, l2_reg)
+    else:
+        best_va_bits = math.inf
 
     history = []
     stop_reason = "max_layers_reached"
@@ -1412,18 +1713,21 @@ def layer_cake_fit_multiclass(
         )
 
         n_pruned = 0
-        if joint_solve and prune_tol > 0.0 and len(cand_ids) > per_layer_k:
+        if joint_solve and prune_tol > 0.0 and len(cand_ids) > max(per_layer_k, len(conf_ids) + 1):
             max_abs = np.max(np.abs(cand_W), axis=1)
-            keep = [j for j in range(len(cand_ids)) if max_abs[j] >= prune_tol]
+            keep = [j for j in range(len(cand_ids)) if (cand_ids[j] in conf_set) or (max_abs[j] >= prune_tol)]
             n_pruned = len(cand_ids) - len(keep)
             if n_pruned > 0 and keep:
                 cand_ids = [cand_ids[j] for j in keep]
                 cand_W, cand_b = _solve_multiclass_softmax(F_tr, y_tr, C, cand_ids, l2_reg=l2_reg)
 
         va_bits = math.inf
-        if F_va is not None and y_va is not None:
-            lg_va_c = F_va[:, cand_ids] @ cand_W + cand_b[None, :]
-            va_bits = _nll_bits_multiclass(lg_va_c, np.asarray(y_va, dtype=np.int64))
+        if val_mode_used != "none":
+            if val_mode_used == "holdout":
+                lg_va_c = F_va[:, cand_ids] @ cand_W + cand_b[None, :]
+                va_bits = _nll_bits_multiclass(lg_va_c, np.asarray(y_va, dtype=np.int64))
+            else:
+                va_bits = _loo_bits_multiclass_softmax(F_tr, y_tr, C, cand_ids, cand_W, cand_b, l2_reg)
             no_gain = (va_bits >= best_va_bits) if min_val_gain_bits == 0.0 else (va_bits > best_va_bits - min_val_gain_bits)
             if no_gain:
                 stop_reason = f"val_sampling_floor_at_layer_{layer}"
@@ -1442,12 +1746,22 @@ def layer_cake_fit_multiclass(
             val_bits=round(va_bits, 2) if math.isfinite(va_bits) else None,
         ))
 
+    n_hs_zeroed = 0
+    if hypersphere_compress and joint_solve and (len(active_ids) - len(conf_ids)) >= 2 and not conf_ids:
+        active_ids, W, b, n_hs_zeroed = _hypersphere_compress_readout_multiclass(
+            F_tr, y_tr, C, active_ids, W, b, l2_reg, F_va, y_va, alpha, val_mode_used=val_mode_used,
+        )
+
     return dict(
         active_ids=active_ids,
         weights=W,
         bias=b,
+        confounder_ids=conf_ids,
+        discovered_ids=[i for i in active_ids if i not in conf_set],
         n_classes=C,
         n_layers=len(history),
+        n_hypersphere_zeroed=int(n_hs_zeroed),
+        val_mode_used=val_mode_used,
         stop_reason=stop_reason,
         history=history,
     )
@@ -1698,75 +2012,248 @@ def _screen_suppressor_pairs_gaussian(
     return None
 
 
-def _screen_cluster_prototypes_gaussian(
-    pred_tr: np.ndarray,
-    F_tr: np.ndarray,
-    y_tr: np.ndarray,
-    active_set: Set[int],
-    corr_thresh: float = 0.45,
-    min_cluster_size: int = 3,
+def _eval_rep_spec(spec: Dict[str, object], Z: np.ndarray) -> np.ndarray:
+    """Evaluate a proposed representation feature on standardized input ``Z``."""
+    kind = spec["kind"]
+    if kind == "pc_factor":
+        return Z @ spec["vec"]
+    if kind == "pc_resid":
+        j = int(spec["feat"])
+        Vr = spec["Vr"]
+        return Z[:, j] - (Z @ Vr) @ Vr[j]
+    if kind == "quad_diag":
+        return Z[:, int(spec["feat"])] ** 2
+    if kind == "radial_norm":
+        idx = spec["feats"]
+        return np.sum(Z[:, idx] ** 2, axis=1) / math.sqrt(float(len(idx)))
+    if kind == "radial_step":
+        idx = spec["feats"]
+        r2 = np.sum(Z[:, idx] ** 2, axis=1)
+        return (r2 > float(spec["thresh"])).astype(np.float64)
+    if kind == "bilinear_pair":
+        a, b = spec["pair"]
+        return Z[:, int(a)] * Z[:, int(b)]
+    if kind == "quad_subspace":
+        return (Z[:, spec["feats"]] @ spec["weights"]) ** 2
+    if kind == "bilinear_subspace":
+        return (Z[:, spec["feats_a"]] @ spec["weights_a"]) * (Z[:, spec["feats_b"]] @ spec["weights_b"])
+    if kind == "regime_gate":
+        g = int(spec["gate_feat"])
+        return np.where(Z[:, g] >= 0.0, 1.0, -1.0) * (Z[:, spec["feats_b"]] @ spec["weights_b"])
+    raise ValueError(f"Unknown representation spec kind: {kind!r}")
+
+
+def _rep_spec_support(spec: Dict[str, object]) -> Set[int]:
+    kind = spec["kind"]
+    if kind == "pc_factor":
+        return set(spec.get("support", []))
+    if kind in ("pc_resid", "quad_diag"):
+        return {int(spec["feat"])}
+    if kind in ("radial_norm", "radial_step", "quad_subspace"):
+        return set(int(i) for i in spec["feats"])
+    if kind == "bilinear_pair":
+        return {int(spec["pair"][0]), int(spec["pair"][1])}
+    if kind == "bilinear_subspace":
+        return set(int(i) for i in spec["feats_a"]) | set(int(i) for i in spec["feats_b"])
+    if kind == "regime_gate":
+        return {int(spec["gate_feat"])} | set(int(i) for i in spec["feats_b"])
+    return set()
+
+
+def _rep_spec_dof(spec: Dict[str, object]) -> int:
+    """Effective supervised degrees of freedom for description-length accounting."""
+    kind = spec["kind"]
+    if kind in ("pc_factor", "pc_resid", "quad_diag", "bilinear_pair", "radial_norm"):
+        return 1
+    if kind == "radial_step":
+        return 2
+    if kind == "quad_subspace":
+        return max(1, len(spec["feats"]))
+    if kind == "bilinear_subspace":
+        return max(2, len(spec["feats_a"]) + len(spec["feats_b"]) - 1)
+    if kind == "regime_gate":
+        return max(2, 1 + len(spec["feats_b"]))
+    return 1
+
+
+def _detect_spiked_pcs(Z_tr: np.ndarray, max_rank: int = 8) -> Optional[np.ndarray]:
+    """100% unsupervised Marchenko-Pastur spiked covariance factor detection (zero y-leakage)."""
+    N, M = Z_tr.shape
+    if M < 3 or N < 20 or M > 256:
+        return None
+    _, s, vt = np.linalg.svd(Z_tr / math.sqrt(float(N)), full_matrices=False)
+    beta = float(min(N, M)) / float(max(N, M))
+    mp_edge = (1.0 + math.sqrt(beta)) * 1.15
+    med_s = max(float(np.median(s)), 1e-6)
+    n_spikes = 0
+    for k in range(min(max_rank, len(s))):
+        if s[k] > mp_edge and s[k] > 1.45 * med_s:
+            n_spikes += 1
+        else:
+            break
+    if n_spikes == 0:
+        return None
+    return vt[:n_spikes].T  # (M, r)
+
+
+def _propose_hessian_candidates(
+    Z_tr: np.ndarray,
+    r_tr: np.ndarray,
+    used_specs: Set[str],
     n_null: int = 39,
     alpha: float = 0.05,
-    branch_tax_bits: float = 2.0,
+    max_sub_feats: int = 48,
     seed: int = 0,
-) -> Optional[Tuple[List[int], float, float]]:
-    """Screen sign-aligned correlated inactive feature clusters (size >= min_cluster_size)
-    against an exact permutation floor + branch tax."""
-    N, M = F_tr.shape
-    inact = [j for j in range(M) if j not in active_set]
-    if len(inact) < min_cluster_size:
-        return None
-    if len(inact) > 256:
-        r = y_tr - pred_tr
-        rc = r - float(np.mean(r))
-        Fi = F_tr[:, inact]
-        Fic = Fi - np.mean(Fi, axis=0, keepdims=True)
-        sd_i = np.std(Fic, axis=0)
-        sc = np.where(sd_i > 1e-8, np.abs(rc @ Fic) / np.where(sd_i > 1e-8, sd_i, 1.0), 0.0)
-        inact = [inact[int(i)] for i in np.argsort(-sc)[:256]]
-    Fc = F_tr[:, inact] - np.mean(F_tr[:, inact], axis=0, keepdims=True)
-    sd = np.std(Fc, axis=0)
-    valid = sd > 1e-8
-    Fn = np.where(valid[None, :], Fc / np.where(valid, sd, 1.0)[None, :], 0.0)
-    Cmat = (Fn.T @ Fn) / float(N)
-    K = len(inact)
-    visited = [False] * K
-    clusters: List[List[int]] = []
-    proto_cols: List[np.ndarray] = []
-    for start in range(K):
-        if visited[start] or not valid[start]:
-            continue
-        comp: List[int] = []
-        signs: List[float] = []
-        q = [(start, 1.0)]
-        visited[start] = True
-        while q:
-            u, sg = q.pop()
-            comp.append(inact[u])
-            signs.append(sg)
-            for v in range(K):
-                if not visited[v] and valid[v] and abs(Cmat[u, v]) >= corr_thresh:
-                    visited[v] = True
-                    q.append((v, sg if Cmat[u, v] >= 0 else -sg))
-        if len(comp) >= min_cluster_size:
-            proto = np.zeros(N, dtype=np.float64)
-            for fid, sg in zip(comp, signs):
-                col = F_tr[:, fid]
-                proto += sg * ((col - float(np.mean(col))) / max(float(np.std(col)), 1e-8))
-            proto /= math.sqrt(float(len(comp)))
-            clusters.append(comp)
-            proto_cols.append(proto)
-    if not clusters:
-        return None
-    Pmat = np.column_stack(proto_cols)
-    scr = cmi_screen_gaussian(
-        pred_tr, Pmat, y_tr, set(), n_null=n_null, alpha=alpha,
-        round_tax_bits=branch_tax_bits, seed=seed,
-    )
-    best_i = int(np.argmax(scr["net_bits"]))
-    if float(scr["net_bits"][best_i]) > 0.0:
-        return clusters[best_i], float(scr["cmi_bits"][best_i]), float(scr["floor_bits"]) + branch_tax_bits
-    return None
+) -> List[Dict[str, object]]:
+    """Unified spectral residual-Hessian representation proposer with exact joint union-max
+    permutation calibration across diagonal, off-diagonal, and spectral channels."""
+    N, M = Z_tr.shape
+    if M < 2 or N < 30:
+        return []
+    rc = r_tr - float(np.mean(r_tr))
+    r_sd = float(np.std(rc))
+    if r_sd <= 1e-12:
+        return []
+    rs = rc / r_sd
+
+    if M <= max_sub_feats:
+        col_map = np.arange(M, dtype=np.int64)
+        Zs = Z_tr
+    else:
+        s2 = np.abs((rs ** 2 - 1.0) @ (Z_tr ** 2)) / float(N)
+        s1 = np.abs(rs @ (Z_tr ** 2)) / float(N)
+        col_map = np.argsort(-(s1 + 0.5 * s2))[:max_sub_feats]
+        Zs = Z_tr[:, col_map]
+    P = len(col_map)
+
+    H_obs = (Zs.T * rs[None, :]) @ Zs / float(N)
+    diag_obs = np.diag(H_obs)
+    H_off = H_obs.copy()
+    np.fill_diagonal(H_off, 0.0)
+    eigvals_obs, eigvecs_obs = np.linalg.eigh(H_obs)
+    spec_obs = max(abs(float(eigvals_obs[-1])), abs(float(eigvals_obs[0])))
+
+    n_null_h = max(int(n_null), 59)
+    alpha_h = max(1e-4, 0.5 * float(alpha))
+    rng = np.random.default_rng(seed)
+    null_diag = np.zeros(n_null_h, dtype=np.float64)
+    null_off = np.zeros(n_null_h, dtype=np.float64)
+    null_spec = np.zeros(n_null_h, dtype=np.float64)
+    for k in range(n_null_h):
+        rp = rs[rng.permutation(N)]
+        Hp = (Zs.T * rp[None, :]) @ Zs / float(N)
+        null_diag[k] = float(np.max(np.abs(np.diag(Hp))))
+        Hp_off = Hp.copy()
+        np.fill_diagonal(Hp_off, 0.0)
+        null_off[k] = float(np.max(np.abs(Hp_off)))
+        evp = np.linalg.eigvalsh(Hp)
+        null_spec[k] = max(abs(float(evp[-1])), abs(float(evp[0])))
+
+    # Joint union-max standardized permutation threshold (strict global FWER across all 3 channels)
+    mu_d, sd_d = float(np.mean(null_diag)), max(float(np.std(null_diag)), 1e-8)
+    mu_o, sd_o = float(np.mean(null_off)), max(float(np.std(null_off)), 1e-8)
+    mu_s, sd_s = float(np.mean(null_spec)), max(float(np.std(null_spec)), 1e-8)
+    joint_null = np.maximum.reduce([
+        (null_diag - mu_d) / sd_d,
+        (null_off - mu_o) / sd_o,
+        (null_spec - mu_s) / sd_s,
+    ])
+    q_idx = min(n_null_h - 1, max(0, int(math.ceil((n_null_h + 1) * (1.0 - alpha_h))) - 1))
+    z_joint = float(np.sort(joint_null)[q_idx])
+    thr_diag = mu_d + z_joint * sd_d
+    thr_off = mu_o + z_joint * sd_o
+    thr_spec = mu_s + z_joint * sd_s
+
+    cands: List[Dict[str, object]] = []
+
+    # 1. Diagonal quadratic / radial norm / radial threshold
+    for sig_d in (np.where(diag_obs > thr_diag)[0], np.where(diag_obs < -thr_diag)[0]):
+        if len(sig_d) >= 1:
+            feats = sorted(int(col_map[j]) for j in sig_d)
+            if len(feats) >= 2:
+                key = f"radial_norm:{feats}"
+                if key not in used_specs:
+                    cands.append(dict(kind="radial_norm", feats=feats, key=key))
+                r2_vals = np.sum(Z_tr[:, feats] ** 2, axis=1)
+                best_thr, best_cor = float(np.median(r2_vals)), -1.0
+                for q in (0.25, 0.35, 0.50, 0.65, 0.75):
+                    th = float(np.quantile(r2_vals, q))
+                    ind = (r2_vals > th).astype(np.float64)
+                    ic = ind - float(np.mean(ind))
+                    c_val = abs(float(np.dot(ic, rs))) / (float(np.linalg.norm(ic)) + 1e-12)
+                    if c_val > best_cor:
+                        best_cor = c_val
+                        best_thr = th
+                key_s = f"radial_step:{feats}"
+                if key_s not in used_specs:
+                    cands.append(dict(kind="radial_step", feats=feats, thresh=best_thr, key=key_s))
+            top_d = int(col_map[sig_d[int(np.argmax(np.abs(diag_obs[sig_d])))]])
+            key_1 = f"quad_diag:{top_d}"
+            if key_1 not in used_specs:
+                cands.append(dict(kind="quad_diag", feat=top_d, key=key_1))
+
+    # 2. Sparse off-diagonal bilinear pair (XOR)
+    abs_off = np.abs(H_off)
+    if float(np.max(abs_off)) > thr_off:
+        ai, bi = np.unravel_index(int(np.argmax(abs_off)), abs_off.shape)
+        a, b = min(int(col_map[ai]), int(col_map[bi])), max(int(col_map[ai]), int(col_map[bi]))
+        key_p = f"bilinear_pair:{a},{b}"
+        if key_p not in used_specs:
+            cands.append(dict(kind="bilinear_pair", pair=(a, b), key=key_p))
+
+    # 3. Spectral rank-1 quadratic OR indefinite bilinear / regime-gated subspace
+    if spec_obs > thr_spec:
+        l_max, l_min = float(eigvals_obs[-1]), float(eigvals_obs[0])
+        v_max, v_min = eigvecs_obs[:, -1], eigvecs_obs[:, 0]
+
+        def _sparsify(v: np.ndarray, max_k: int = 8) -> Tuple[List[int], np.ndarray]:
+            av = np.abs(v)
+            thr_v = max(1.8 / math.sqrt(float(P)), 0.20 * float(np.max(av)))
+            idx = np.where(av >= thr_v)[0]
+            if len(idx) == 0:
+                idx = np.array([int(np.argmax(av))])
+            elif len(idx) > max_k:
+                idx = np.argsort(-av)[:max_k]
+            idx = np.sort(idx)
+            w_sub = v[idx].copy()
+            w_sub /= max(float(np.linalg.norm(w_sub)), 1e-12)
+            return [int(col_map[j]) for j in idx], w_sub
+
+        v_dom = v_max if abs(l_max) >= abs(l_min) else v_min
+        f_q, w_q = _sparsify(v_dom, max_k=8)
+        if len(f_q) >= 2:
+            key_q = f"quad_subspace:{f_q}"
+            if key_q not in used_specs:
+                cands.append(dict(kind="quad_subspace", feats=f_q, weights=w_q, key=key_q))
+
+        if l_max > 0.65 * thr_spec and (-l_min) > 0.65 * thr_spec:
+            ratio = min(l_max, -l_min) / max(l_max, -l_min, 1e-12)
+            if ratio >= 0.45:
+                best_pair = None
+                best_l1 = math.inf
+                for sgn in (1.0, -1.0):
+                    a_raw = (v_max + sgn * v_min) / math.sqrt(2.0)
+                    b_raw = (v_max - sgn * v_min) / math.sqrt(2.0)
+                    l1_val = float(np.sum(np.abs(a_raw)) + np.sum(np.abs(b_raw)))
+                    if l1_val < best_l1:
+                        best_l1 = l1_val
+                        best_pair = (a_raw, b_raw)
+                a_raw, b_raw = best_pair
+                fa, wa = _sparsify(a_raw, max_k=6)
+                fb, wb = _sparsify(b_raw, max_k=6)
+                if fa and fb:
+                    key_b = f"bilinear_subspace:{fa}:{fb}"
+                    if key_b not in used_specs:
+                        cands.append(dict(kind="bilinear_subspace", feats_a=fa, weights_a=wa, feats_b=fb, weights_b=wb, key=key_b))
+                    if len(fa) == 1 and len(fb) >= 2:
+                        key_g = f"regime_gate:{fa[0]}:{fb}"
+                        if key_g not in used_specs:
+                            cands.append(dict(kind="regime_gate", gate_feat=fa[0], feats_b=fb, weights_b=wb, key=key_g))
+                    elif len(fb) == 1 and len(fa) >= 2:
+                        key_g = f"regime_gate:{fb[0]}:{fa}"
+                        if key_g not in used_specs:
+                            cands.append(dict(kind="regime_gate", gate_feat=fb[0], feats_b=fa, weights_b=wa, key=key_g))
+    return cands
 
 
 def _screen_interactions_gaussian(
@@ -1840,30 +2327,34 @@ def _layer_cake_fit_gaussian_backtrack(
     alpha: float,
     hypersphere_compress: bool,
     allow_interactions: bool,
+    propose_representations: bool,
     consolidate: bool,
-    max_lookahead: int,
     seed: int,
 ) -> Dict[str, object]:
-    """Selective structural backtracking Layer-Cake solver for Gaussian regression.
+    """Selective structural backtracking + optional representation proposal for Gaussian regression.
 
-    Distinguishes discovery (Signals A-D) from post-discovery consolidation (Phase 3):
+    Simplified architecture (removing redundant provisional lookahead and ad-hoc cluster rescue,
+    fixing multi-group and LOO consolidation):
     - Signal A (sub-batch salvage): recovers genuine features inside a Val-rejected batch
-      while paying Kraft cost ``log2(len(picked) + 1)`` bits.
-    - Signal B (adaptive-cost backward drop-one): O(N_va * K) validation-gradient pre-filter
-      (exact holdout or analytical PRESS LOO residuals) unioned with weak training ``|t| < 2.0``
-      (<= 8 probes), paying adaptive tax ``log2(n_probed + 1)`` bits for impostor eviction,
-      checking tie-vs-drop on correlated same-sign siblings, and banning evicted IDs against
-      ping-pong thrashing.
-    - Signal C (bounded provisional lookahead): at most ``max_lookahead`` 1-step bridges when
-      a provisionally Val-negative stepping stone enables a joint gain > 2.0 bits.
-    - Signal D1 (high-correlation linear suppressor pairs): 2-DOF joint CMI screen restricted
-      to ``|corr(a, b)| >= 0.45`` (top 48 pairs) + 2.0b branch tax.
-    - Signal D2 (sub-floor correlated cluster rescue): screens sign-aligned correlated inactive
-      clusters (size >= 3) + 2.0b branch tax.
-    - Signal D3 (opt-in ``allow_interactions=True``): budgeted pairwise multiplicative/XOR
-      product rescue (``x_a * x_b``) + 2.5b branch tax.
-    - Phase 3 (``consolidate=True``): post-discovery weight tying of correlated same-sign
-      active features whenever tying strictly lowers Val/LOO NLL.
+      paying Kraft cost ``log2(len(picked) + 1)`` bits.
+    - Signal B (economical backward drop-one): O(N_va * K) validation-gradient pre-filter
+      (holdout or analytical PRESS LOO) unioned with unbiased OLS ``|t| < 2.0`` (<= 8 probes),
+      paying adaptive tax ``log2(n_probed + 1)`` bits + heteroscedasticity-robust paired-t
+      outlier guard for impostor eviction, sibling tie-vs-drop protection, and ``evicted_ban``.
+    - Signal C (stall-only high-correlation linear suppressor pairs): 2-DOF joint CMI screen
+      restricted to ``|corr(a, b)| >= 0.45`` (top 48 pairs) + 2.0b branch tax (handles both
+      suppressors and Val-negative linear stepping stones directly).
+    - Signal D (opt-in ``propose_representations=True``):
+      1. Unsupervised Marchenko-Pastur spiked-PC basis (``pc_factor`` + confounder-whitened
+         ``pc_resid``, zero y-leakage, exact permutation FWER);
+      2. Unified spectral residual-Hessian ``H_r = (1/N) Z^T diag(r_std) Z`` calibrated by
+         exact joint union-max permutation across diagonal, off-diagonal, and spectral channels
+         (proposing ``radial_norm``, ``radial_step``, ``quad_diag``, ``bilinear_pair``,
+         ``quad_subspace``, ``bilinear_subspace``, or ``regime_gate``), strictly gated by
+         Val/LOO MDL.
+    - Phase 3 (``consolidate=True``): joint multi-group post-discovery weight tying of clique-
+      correlated same-sign active features, keeping all accepted groups simultaneously tied and
+      evaluating exact holdout or tied-design ``Z_tr`` LOO.
     """
     N_tr, M_orig = F_tr.shape
     has_va = F_va is not None and y_va is not None
@@ -1871,15 +2362,19 @@ def _layer_cake_fit_gaussian_backtrack(
         F_va = np.asarray(F_va, dtype=np.float64)
         y_va = np.asarray(y_va, dtype=np.float64)
 
-    F_tr_aug = F_tr.copy()
-    F_va_aug = F_va.copy() if has_va else None
     mu_orig = np.mean(F_tr, axis=0)
     sd_raw = np.std(F_tr, axis=0)
     sd_orig = np.where(sd_raw > 1e-8, sd_raw, 1.0)
+    Z_tr = (F_tr - mu_orig[None, :]) / sd_orig[None, :]
+    Z_va = (F_va - mu_orig[None, :]) / sd_orig[None, :] if has_va else None
+
+    F_tr_aug = F_tr.copy()
+    F_va_aug = F_va.copy() if has_va else None
     rule_bits_aug = None if rule_bits is None else np.asarray(rule_bits, dtype=np.float64).copy()
 
     interaction_pairs_all: List[Tuple[int, int]] = []
-    interaction_col_map: Dict[int, Tuple[int, int]] = {}
+    rep_specs: Dict[int, Dict[str, object]] = {}
+    used_rep_keys: Set[str] = set()
 
     b0 = float(np.mean(y_tr))
     active_aug_ids: List[int] = []
@@ -1893,10 +2388,11 @@ def _layer_cake_fit_gaussian_backtrack(
     events: List[str] = []
     history = []
     stop_reason = "max_layers_reached"
-    lookahead_used = 0
     suppressor_used = 0
-    group_used = 0
     interaction_used = 0
+    hess_used = 0
+    pc_basis_checked = False
+    Vr_cached: Optional[np.ndarray] = None
     evicted_ban: Set[int] = set()
 
     def _solve_and_eval(ids: List[int]) -> Tuple[np.ndarray, float, float]:
@@ -1918,8 +2414,6 @@ def _layer_cake_fit_gaussian_backtrack(
             K_c = len(cur_ids)
             X_cur = F_tr_aug[:, cur_ids]
             Xc = X_cur - np.mean(X_cur, axis=0, keepdims=True)
-            # Compute unbiased OLS partial t-stats (testing H0: beta_j = 0 | X_{-j}) when K < N - 5;
-            # using Ridge-shrunk weights artificially inflates t-stats of redundant correlated shortcuts!
             if K_c < N_tr - 5:
                 H_ols = Xc.T @ Xc + 1e-6 * np.eye(K_c)
                 H_ols_inv = np.linalg.pinv(H_ols)
@@ -1936,7 +2430,6 @@ def _layer_cake_fit_gaussian_backtrack(
                 se = np.sqrt(np.maximum(sig2 * np.diag(H_inv), 1e-12))
                 t_stats = np.abs(cur_w) / se
 
-            # O(N_va * K) validation-gradient pre-filter (supports both holdout and analytical LOO!)
             val_suspect: List[int] = []
             if val_mode_used == "holdout" and F_va_aug is not None and y_va is not None:
                 Xv = F_va_aug[:, cur_ids]
@@ -1991,15 +2484,18 @@ def _layer_cake_fit_gaussian_backtrack(
                         k_sib = sibs[int(np.argmax([C_c[j, k] for k in sibs]))]
                         others = [m for m in range(K_c) if m not in (j, k_sib)]
                         Z_cols = [F_tr_aug[:, cur_ids[m]] for m in others] + [0.5 * (Xn_c[:, j] + Xn_c[:, k_sib])]
-                        Z_tr = np.column_stack(Z_cols)
-                        zw, _ = _solve_gaussian_ridge(Z_tr, y_tr, list(range(Z_tr.shape[1])), l2_reg=l2_reg)
-                        w_t = np.zeros(K_c, dtype=np.float64)
-                        for pos_m, m in enumerate(others):
-                            w_t[m] = zw[pos_m]
-                        w_t[j] = 0.5 * zw[-1] / sd_c[j]
-                        w_t[k_sib] = 0.5 * zw[-1] / sd_c[k_sib]
-                        b_t = float(np.mean(y_tr) - np.dot(np.mean(X_cur, axis=0), w_t))
-                        v_tie = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, cur_ids, w_t, b_t, l2_reg, val_mode_used)
+                        Z_tie_tr = np.column_stack(Z_cols)
+                        if val_mode_used == "loo":
+                            v_tie = _loo_bits_gaussian_ridge(Z_tie_tr, y_tr, list(range(Z_tie_tr.shape[1])), l2_reg)
+                        else:
+                            zw, _ = _solve_gaussian_ridge(Z_tie_tr, y_tr, list(range(Z_tie_tr.shape[1])), l2_reg=l2_reg)
+                            w_t = np.zeros(K_c, dtype=np.float64)
+                            for pos_m, m in enumerate(others):
+                                w_t[m] = zw[pos_m]
+                            w_t[j] = 0.5 * zw[-1] / sd_c[j]
+                            w_t[k_sib] = 0.5 * zw[-1] / sd_c[k_sib]
+                            b_t = float(np.mean(y_tr) - np.dot(np.mean(X_cur, axis=0), w_t))
+                            v_tie = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, cur_ids, w_t, b_t, l2_reg, val_mode_used)
                         if v_tie <= sv:
                             redundant_shortcut = False
                 if (clear_impostor or redundant_shortcut) and sv < best_dv:
@@ -2011,6 +2507,67 @@ def _layer_cake_fit_gaussian_backtrack(
             evicted_ban.add(dropped_id)
             events.append(f"backward_evict({dropped_id})")
         return cur_ids, cur_w, cur_b, cur_v
+
+    def _try_unsupervised_pc_basis(layer_idx: int) -> Tuple[bool, float]:
+        nonlocal pc_basis_checked, Vr_cached, n_screens, n_solves
+        nonlocal F_tr_aug, F_va_aug, rule_bits_aug, active_aug_ids, w_aug, b, best_va_bits, pred_tr
+        if not pc_basis_checked:
+            pc_basis_checked = True
+            Vr_cached = _detect_spiked_pcs(Z_tr)
+        if Vr_cached is None:
+            return False, 0.0
+        r_sp = Vr_cached.shape[1]
+        pc_tr = Z_tr @ Vr_cached
+        res_tr = Z_tr - pc_tr @ Vr_cached.T
+        pool_tr = np.column_stack([pc_tr, res_tr])
+        pool_specs: List[Dict[str, object]] = []
+        for k in range(r_sp):
+            vk = Vr_cached[:, k]
+            supp_k = [int(j) for j in np.where(np.abs(vk) >= 1.5 / math.sqrt(float(M_orig)))[0]]
+            pool_specs.append(dict(kind="pc_factor", vec=vk, support=supp_k, key=f"pc_factor:{k}"))
+        for j in range(M_orig):
+            pool_specs.append(dict(kind="pc_resid", feat=j, Vr=Vr_cached, key=f"pc_resid:{j}"))
+        ban_pool = {idx for idx, sp in enumerate(pool_specs) if sp["key"] in used_rep_keys}
+        n_screens += 1
+        scr_pc = cmi_screen_gaussian(
+            pred_tr, pool_tr, y_tr, ban_pool,
+            n_null=n_null, alpha=alpha, round_tax_bits=2.0,
+            threshold_mode="max", seed=seed + 419 * layer_idx,
+        )
+        net_pc = scr_pc["net_bits"]
+        pick_pc: List[int] = []
+        for idx in np.argsort(-net_pc):
+            idx = int(idx)
+            if idx in ban_pool or net_pc[idx] <= 0.0:
+                break
+            pick_pc.append(idx)
+            if len(pick_pc) >= min(4, per_layer_k):
+                break
+        if not pick_pc:
+            return False, 0.0
+        new_tr_cols = [pool_tr[:, idx] for idx in pick_pc]
+        new_va_cols = [_eval_rep_spec(pool_specs[idx], Z_va) for idx in pick_pc] if (has_va and Z_va is not None) else None
+        start_col = F_tr_aug.shape[1]
+        F_tr_cand = np.column_stack([F_tr_aug] + new_tr_cols)
+        F_va_cand = np.column_stack([F_va_aug] + new_va_cols) if (has_va and F_va_aug is not None and new_va_cols is not None) else None
+        cand_ids = active_aug_ids + list(range(start_col, start_col + len(pick_pc)))
+        n_solves += 1
+        cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg)
+        cv = _eval_val_gaussian(F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+        if val_mode_used == "none" or cv < best_va_bits - 2.0:
+            F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
+            if rule_bits_aug is not None:
+                rule_bits_aug = np.append(rule_bits_aug, np.zeros(len(pick_pc), dtype=np.float64))
+            for offset, idx in enumerate(pick_pc):
+                sp = pool_specs[idx]
+                rep_specs[start_col + offset] = sp
+                used_rep_keys.add(str(sp["key"]))
+            cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
+            active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
+            pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b if active_aug_ids else np.full(N_tr, b)
+            events.append(f"rep_pc_basis({[pool_specs[i]['kind'] for i in pick_pc]})")
+            return True, float(scr_pc["cmi_bits"][pick_pc[0]])
+        return False, 0.0
 
     for layer in range(1, max_layers + 1):
         round_tax = _kraft_round_tax(layer, use_kraft_round_tax)
@@ -2058,128 +2615,144 @@ def _layer_cake_fit_gaussian_backtrack(
                     active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
                     pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b if active_aug_ids else np.full(N_tr, b)
                     accepted = True
-            else:
+            elif len(picked) > 1:
                 # Signal A: Sub-batch salvage on rejected batch (Kraft tax log2(len(picked)+1))
-                if len(picked) > 1:
-                    salv_tax = math.log2(float(len(picked) + 1))
-                    salv_ids = list(active_aug_ids)
-                    salv_w, salv_b, salv_v = w_aug, b, best_va_bits
-                    for cid in picked:
-                        tw, tb, tv = _solve_and_eval(salv_ids + [cid])
-                        req = salv_tax if len(salv_ids) == len(active_aug_ids) else 0.5
-                        if tv < salv_v - req:
-                            salv_ids = salv_ids + [cid]
-                            salv_w, salv_b, salv_v = tw, tb, tv
-                        else:
-                            evicted_ban.add(cid)
-                    if len(salv_ids) > len(active_aug_ids):
-                        salv_ids, salv_w, salv_b, salv_v = _backward_drop_pass(salv_ids, salv_w, salv_b, salv_v)
-                        if salv_v < best_va_bits - salv_tax:
-                            n_kept = len(salv_ids) - len(active_aug_ids)
-                            active_aug_ids, w_aug, b, best_va_bits = salv_ids, salv_w, salv_b, salv_v
-                            pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
-                            events.append(f"salvage_layer_{layer}(kept={n_kept}/{len(picked)})")
-                            accepted = True
-
-                # Signal C: Bounded provisional 1-step lookahead bridge
-                if not accepted and lookahead_used < max_lookahead:
-                    lookahead_used += 1
-                    seed_id = picked[0]
-                    prov_ids = active_aug_ids + [seed_id]
-                    pw, pb, _ = _solve_and_eval(prov_ids)
-                    prov_pred = F_tr_aug[:, prov_ids] @ pw + pb
-                    n_screens += 1
-                    scr2 = cmi_screen_gaussian(
-                        prov_pred, F_tr_aug, y_tr, set(prov_ids) | evicted_ban,
-                        rule_bits=rule_bits_aug, n_null=n_null, alpha=alpha,
-                        round_tax_bits=2.0, threshold_mode=threshold_mode,
-                        seed=seed + 701 * layer,
-                    )
-                    top2 = int(np.argmax(scr2["net_bits"]))
-                    if float(scr2["net_bits"][top2]) > 0.0:
-                        br_ids = prov_ids + [top2]
-                        bw, bb, bv = _solve_and_eval(br_ids)
-                        br_ids, bw, bb, bv = _backward_drop_pass(br_ids, bw, bb, bv)
-                        if bv < best_va_bits - 2.0:
-                            active_aug_ids, w_aug, b, best_va_bits = br_ids, bw, bb, bv
-                            pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
-                            events.append(f"lookahead_bridge({seed_id}->{top2})")
-                            accepted = True
-
-        # Signal D: 1D peel stalled or rejected -> budgeted higher-order rescues
-        if not accepted:
-            if suppressor_used < 2:
-                n_screens += 1
-                sup = _screen_suppressor_pairs_gaussian(
-                    pred_tr, F_tr, y_tr, set(active_aug_ids) | evicted_ban,
-                    n_null=n_null, alpha=alpha, branch_tax_bits=2.0, seed=seed + 313 * layer,
-                )
-                if sup is not None:
-                    (a, bp), cmi_s, _ = sup
-                    add_ids = [x for x in (a, bp) if x not in active_aug_ids]
-                    cand_ids = active_aug_ids + add_ids
-                    cw, cb, cv = _solve_and_eval(cand_ids)
-                    if val_mode_used == "none" or cv < best_va_bits - 2.0:
-                        cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
-                        active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
-                        pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
-                        suppressor_used += 1
-                        top_cmi_rec = cmi_s
-                        events.append(f"suppressor_pair({a},{bp})")
-                        accepted = True
-
-            if not accepted and group_used < 1:
-                n_screens += 1
-                grp = _screen_cluster_prototypes_gaussian(
-                    pred_tr, F_tr, y_tr, set(active_aug_ids) | evicted_ban,
-                    n_null=n_null, alpha=alpha, branch_tax_bits=2.0, seed=seed + 419 * layer,
-                )
-                if grp is not None:
-                    comp, cmi_g, _ = grp
-                    cand_ids = active_aug_ids + [x for x in comp if x not in active_aug_ids]
-                    cw, cb, cv = _solve_and_eval(cand_ids)
-                    if val_mode_used == "none" or cv < best_va_bits - 2.0:
-                        active_aug_ids, w_aug, b, best_va_bits = cand_ids, cw, cb, cv
-                        pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
-                        group_used += 1
-                        top_cmi_rec = cmi_g
-                        events.append(f"group_rescue(size={len(comp)})")
-                        accepted = True
-
-            if not accepted and allow_interactions and interaction_used < 2:
-                n_screens += 1
-                inter = _screen_interactions_gaussian(
-                    pred_tr, F_tr, y_tr, [i for i in active_aug_ids if i < M_orig],
-                    set(interaction_pairs_all), n_null=n_null, alpha=alpha,
-                    branch_tax_bits=2.5, seed=seed + 521 * layer,
-                )
-                if inter is not None:
-                    (a, bp), cmi_i, _ = inter
-                    col_tr = ((F_tr[:, a] - mu_orig[a]) / sd_orig[a]) * ((F_tr[:, bp] - mu_orig[bp]) / sd_orig[bp])
-                    new_col_id = F_tr_aug.shape[1]
-                    F_tr_cand = np.column_stack([F_tr_aug, col_tr])
-                    if has_va:
-                        col_va = ((F_va[:, a] - mu_orig[a]) / sd_orig[a]) * ((F_va[:, bp] - mu_orig[bp]) / sd_orig[bp])
-                        F_va_cand = np.column_stack([F_va_aug, col_va])
+                salv_tax = math.log2(float(len(picked) + 1))
+                salv_ids = list(active_aug_ids)
+                salv_w, salv_b, salv_v = w_aug, b, best_va_bits
+                for cid in picked:
+                    tw, tb, tv = _solve_and_eval(salv_ids + [cid])
+                    req = salv_tax if len(salv_ids) == len(active_aug_ids) else 0.5
+                    if tv < salv_v - req:
+                        salv_ids = salv_ids + [cid]
+                        salv_w, salv_b, salv_v = tw, tb, tv
                     else:
-                        F_va_cand = None
-                    cand_ids = active_aug_ids + [new_col_id]
-                    n_solves += 1
-                    cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg)
-                    cv = _eval_val_gaussian(F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
-                    if val_mode_used == "none" or cv < best_va_bits - 2.5:
-                        F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
-                        if rule_bits_aug is not None:
-                            rb_new = float(rule_bits_aug[a] + rule_bits_aug[bp])
-                            rule_bits_aug = np.append(rule_bits_aug, rb_new)
-                        interaction_pairs_all.append((a, bp))
-                        interaction_col_map[new_col_id] = (a, bp)
-                        active_aug_ids, w_aug, b, best_va_bits = cand_ids, cw, cb, cv
+                        evicted_ban.add(cid)
+                if len(salv_ids) > len(active_aug_ids):
+                    salv_ids, salv_w, salv_b, salv_v = _backward_drop_pass(salv_ids, salv_w, salv_b, salv_v)
+                    if salv_v < best_va_bits - salv_tax:
+                        n_kept = len(salv_ids) - len(active_aug_ids)
+                        active_aug_ids, w_aug, b, best_va_bits = salv_ids, salv_w, salv_b, salv_v
                         pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
-                        interaction_used += 1
-                        top_cmi_rec = cmi_i
-                        events.append(f"interaction_xor({a}*{bp})")
+                        events.append(f"salvage_layer_{layer}(kept={n_kept}/{len(picked)})")
                         accepted = True
+
+        # Stall-only rescues:
+        # When propose_representations=True and >= 2 global confounders exist, test unsupervised PC basis first
+        # (since 2-feature suppressor pairs cannot cancel >= 2 confounders).
+        if not accepted and propose_representations:
+            if not pc_basis_checked:
+                pc_basis_checked = True
+                Vr_cached = _detect_spiked_pcs(Z_tr)
+            if Vr_cached is not None and Vr_cached.shape[1] >= 2:
+                ok_pc, cmi_pc = _try_unsupervised_pc_basis(layer)
+                if ok_pc:
+                    top_cmi_rec = cmi_pc
+                    accepted = True
+
+        # Signal C: High-correlation 2-DOF linear suppressor pairs (also solves linear stepping stones!)
+        if not accepted and suppressor_used < 2:
+            n_screens += 1
+            sup = _screen_suppressor_pairs_gaussian(
+                pred_tr, F_tr, y_tr, set(active_aug_ids) | evicted_ban,
+                n_null=n_null, alpha=alpha, branch_tax_bits=2.0, seed=seed + 313 * layer,
+            )
+            if sup is not None:
+                (a, bp), cmi_s, _ = sup
+                add_ids = [x for x in (a, bp) if x not in active_aug_ids]
+                cand_ids = active_aug_ids + add_ids
+                cw, cb, cv = _solve_and_eval(cand_ids)
+                if val_mode_used == "none" or cv < best_va_bits - 2.0:
+                    cw_ids, cw, cb, cv = _backward_drop_pass(cand_ids, cw, cb, cv)
+                    active_aug_ids, w_aug, b, best_va_bits = cw_ids, cw, cb, cv
+                    pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                    suppressor_used += 1
+                    top_cmi_rec = cmi_s
+                    events.append(f"suppressor_pair({a},{bp})")
+                    accepted = True
+
+        # Unsupervised 1-spike PC basis (sub-floor shared factor / single confounder)
+        if not accepted and propose_representations and Vr_cached is not None and Vr_cached.shape[1] == 1:
+            ok_pc, cmi_pc = _try_unsupervised_pc_basis(layer)
+            if ok_pc:
+                top_cmi_rec = cmi_pc
+                accepted = True
+
+        # Signal D: Nonlinear representation proposal
+        if not accepted and propose_representations and hess_used < 3:
+            n_screens += 1
+            cands = _propose_hessian_candidates(
+                Z_tr, y_tr - pred_tr, used_rep_keys, n_null=n_null, alpha=alpha, seed=seed + 521 * layer,
+            )
+            if cands:
+                best_cand = None
+                best_gain = 0.0
+                base_tax = 3.5 if (val_mode_used == "loo" and N_tr < 80) else 2.5
+                dof_slope = 1.0 if (val_mode_used == "loo" and N_tr < 80) else 0.75
+                for sp in cands:
+                    col_tr = _eval_rep_spec(sp, Z_tr)
+                    col_va = _eval_rep_spec(sp, Z_va) if (has_va and Z_va is not None) else None
+                    new_id = F_tr_aug.shape[1]
+                    F_tr_c = np.column_stack([F_tr_aug, col_tr])
+                    F_va_c = np.column_stack([F_va_aug, col_va]) if (has_va and F_va_aug is not None and col_va is not None) else None
+                    cand_ids = active_aug_ids + [new_id]
+                    n_solves += 1
+                    cw, cb = _solve_gaussian_ridge(F_tr_c, y_tr, cand_ids, l2_reg=l2_reg)
+                    cv = _eval_val_gaussian(F_tr_c, y_tr, F_va_c, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+                    tax = base_tax + dof_slope * float(_rep_spec_dof(sp))
+                    gain = (best_va_bits - cv) - tax if val_mode_used != "none" else 1.0
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_cand = (sp, F_tr_c, F_va_c, cand_ids, cw, cb, cv)
+                if best_cand is not None:
+                    sp, F_tr_aug, F_va_aug, active_aug_ids, w_aug, b, best_va_bits = best_cand
+                    if rule_bits_aug is not None:
+                        rule_bits_aug = np.append(rule_bits_aug, 0.0)
+                    rep_specs[active_aug_ids[-1]] = sp
+                    used_rep_keys.add(str(sp["key"]))
+                    if sp["kind"] == "bilinear_pair":
+                        interaction_pairs_all.append(tuple(sp["pair"]))
+                    pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                    hess_used += 1
+                    top_cmi_rec = max(0.0, best_gain)
+                    events.append(f"rep_hess({sp['kind']})")
+                    accepted = True
+        elif not accepted and allow_interactions and not propose_representations and interaction_used < 2:
+            n_screens += 1
+            inter = _screen_interactions_gaussian(
+                pred_tr, F_tr, y_tr, [i for i in active_aug_ids if i < M_orig],
+                set(interaction_pairs_all), n_null=n_null, alpha=alpha,
+                branch_tax_bits=2.5, seed=seed + 521 * layer,
+            )
+            if inter is not None:
+                (a, bp), cmi_i, _ = inter
+                sp = dict(kind="bilinear_pair", pair=(a, bp), key=f"bilinear_pair:{a},{bp}")
+                col_tr = _eval_rep_spec(sp, Z_tr)
+                new_col_id = F_tr_aug.shape[1]
+                F_tr_cand = np.column_stack([F_tr_aug, col_tr])
+                F_va_cand = (
+                    np.column_stack([F_va_aug, _eval_rep_spec(sp, Z_va)])
+                    if (has_va and F_va_aug is not None and Z_va is not None)
+                    else None
+                )
+                cand_ids = active_aug_ids + [new_col_id]
+                n_solves += 1
+                cw, cb = _solve_gaussian_ridge(F_tr_cand, y_tr, cand_ids, l2_reg=l2_reg)
+                cv = _eval_val_gaussian(F_tr_cand, y_tr, F_va_cand, y_va, cand_ids, cw, cb, l2_reg, val_mode_used)
+                if val_mode_used == "none" or cv < best_va_bits - 2.5:
+                    F_tr_aug, F_va_aug = F_tr_cand, F_va_cand
+                    if rule_bits_aug is not None:
+                        rb_new = float(rule_bits_aug[a] + rule_bits_aug[bp])
+                        rule_bits_aug = np.append(rule_bits_aug, rb_new)
+                    interaction_pairs_all.append((a, bp))
+                    rep_specs[new_col_id] = sp
+                    used_rep_keys.add(str(sp["key"]))
+                    active_aug_ids, w_aug, b, best_va_bits = cand_ids, cw, cb, cv
+                    pred_tr = F_tr_aug[:, active_aug_ids] @ w_aug + b
+                    interaction_used += 1
+                    top_cmi_rec = cmi_i
+                    events.append(f"interaction_xor({a}*{bp})")
+                    accepted = True
 
         if not accepted:
             stop_reason = (
@@ -2198,8 +2771,10 @@ def _layer_cake_fit_gaussian_backtrack(
             val_bits=round(best_va_bits, 2) if math.isfinite(best_va_bits) else None,
         ))
 
-    # Phase 3: Post-discovery consolidation (weight tying of correlated same-sign active features)
+    # Phase 3: Joint multi-group post-discovery consolidation (keeps ALL accepted groups tied
+    # simultaneously and evaluates exact holdout or tied-design Z_tr LOO!)
     tied_groups: List[List[int]] = []
+    accepted_pos_groups: List[List[int]] = []
     if consolidate and val_mode_used != "none" and len(active_aug_ids) >= 2:
         X_act = F_tr_aug[:, active_aug_ids]
         sd_a_raw = np.std(X_act, axis=0)
@@ -2209,58 +2784,102 @@ def _layer_cake_fit_gaussian_backtrack(
         eff_w = w_aug * sd_a
         K_a = len(active_aug_ids)
         vis = [False] * K_a
+        cand_groups: List[List[int]] = []
         for i in range(K_a):
             if vis[i]:
                 continue
             grp = [i]
             vis[i] = True
             for j in range(i + 1, K_a):
-                if not vis[j] and C_act[i, j] >= 0.45 and (eff_w[i] * eff_w[j] > 0):
+                if (
+                    not vis[j]
+                    and (eff_w[i] * eff_w[j] > 0)
+                    and all(C_act[m, j] >= 0.45 for m in grp)
+                ):
                     grp.append(j)
                     vis[j] = True
             if len(grp) >= 2:
-                other_idx = [k for k in range(K_a) if k not in grp]
-                Z_cols = [F_tr_aug[:, active_aug_ids[k]] for k in other_idx]
-                Z_cols.append(np.mean(Xn[:, grp], axis=1))
-                Z_tr = np.column_stack(Z_cols)
-                n_solves += 1
-                zw, _ = _solve_gaussian_ridge(Z_tr, y_tr, list(range(Z_tr.shape[1])), l2_reg=l2_reg)
-                w_tied = np.zeros(K_a, dtype=np.float64)
-                for pos, k in enumerate(other_idx):
-                    w_tied[k] = zw[pos]
-                w_proto = zw[-1] / float(len(grp))
-                for k in grp:
+                cand_groups.append(grp)
+
+        for grp in cand_groups:
+            trial_groups = accepted_pos_groups + [grp]
+            grouped_pos = {k for g in trial_groups for k in g}
+            free_idx = [k for k in range(K_a) if k not in grouped_pos]
+            Z_cols = [F_tr_aug[:, active_aug_ids[k]] for k in free_idx]
+            for g in trial_groups:
+                Z_cols.append(np.mean(Xn[:, g], axis=1))
+            Z_tr_tie = np.column_stack(Z_cols)
+            n_solves += 1
+            zw, _ = _solve_gaussian_ridge(Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg=l2_reg)
+            w_tied = np.zeros(K_a, dtype=np.float64)
+            for pos, k in enumerate(free_idx):
+                w_tied[k] = zw[pos]
+            for g_i, g in enumerate(trial_groups):
+                w_proto = zw[len(free_idx) + g_i] / float(len(g))
+                for k in g:
                     w_tied[k] = w_proto / sd_a[k]
-                b_tied = float(np.mean(y_tr) - np.dot(np.mean(X_act, axis=0), w_tied))
+            b_tied = float(np.mean(y_tr) - np.dot(np.mean(X_act, axis=0), w_tied))
+            if val_mode_used == "loo":
+                v_tied = _loo_bits_gaussian_ridge(Z_tr_tie, y_tr, list(range(Z_tr_tie.shape[1])), l2_reg)
+            else:
                 v_tied = _eval_val_gaussian(F_tr_aug, y_tr, F_va_aug, y_va, active_aug_ids, w_tied, b_tied, l2_reg, val_mode_used)
-                if v_tied < best_va_bits:
-                    w_aug, b, best_va_bits = w_tied, b_tied, v_tied
-                    tied_groups.append([active_aug_ids[k] for k in grp if active_aug_ids[k] < M_orig])
-                    events.append(f"consolidate_tie(size={len(grp)})")
+            if v_tied < best_va_bits:
+                w_aug, b, best_va_bits = w_tied, b_tied, v_tied
+                accepted_pos_groups = trial_groups
+                events.append(f"consolidate_tie(size={len(grp)})")
+
+        for g in accepted_pos_groups:
+            orig_g = [active_aug_ids[k] for k in g if active_aug_ids[k] < M_orig]
+            if len(orig_g) >= 2:
+                tied_groups.append(orig_g)
 
     n_hs_zeroed = 0
-    if hypersphere_compress and not tied_groups and not interaction_col_map and len(active_aug_ids) >= 2:
+    if hypersphere_compress and not accepted_pos_groups and not rep_specs and len(active_aug_ids) >= 2:
         active_aug_ids, w_aug, b, n_hs_zeroed = _hypersphere_compress_readout_gaussian(
             F_tr_aug, y_tr, active_aug_ids, w_aug, b, l2_reg, F_va_aug, y_va, alpha, val_mode_used=val_mode_used,
         )
 
-    # Separate linear features and optional interaction terms so len(weights) == len(active_ids) always!
+    # Separate linear features and proposed/interaction features so len(weights) == len(active_ids) ALWAYS!
     lin_pos = [j for j, cid in enumerate(active_aug_ids) if cid < M_orig]
-    int_pos = [j for j, cid in enumerate(active_aug_ids) if cid >= M_orig]
+    rep_pos = [j for j, cid in enumerate(active_aug_ids) if cid >= M_orig]
     active_ids = [active_aug_ids[j] for j in lin_pos]
     weights = w_aug[lin_pos] if lin_pos else np.zeros(0, dtype=np.float64)
-    active_int_pairs = [interaction_col_map[active_aug_ids[j]] for j in int_pos]
-    int_weights = w_aug[int_pos] if int_pos else np.zeros(0, dtype=np.float64)
+
+    active_rep_specs = [rep_specs[active_aug_ids[j]] for j in rep_pos]
+    active_rep_weights = w_aug[rep_pos] if rep_pos else np.zeros(0, dtype=np.float64)
+
+    # Backward-compatible interaction_pairs / interaction_weights views
+    pair_pos = [j for j in rep_pos if rep_specs[active_aug_ids[j]]["kind"] == "bilinear_pair"]
+    active_int_pairs = [tuple(rep_specs[active_aug_ids[j]]["pair"]) for j in pair_pos]
+    int_weights = w_aug[pair_pos] if pair_pos else np.zeros(0, dtype=np.float64)
+
+    proposed_features = [
+        dict(
+            kind=sp["kind"],
+            support=sorted(_rep_spec_support(sp)),
+            dof=_rep_spec_dof(sp),
+            weight=float(wi),
+        )
+        for sp, wi in zip(active_rep_specs, active_rep_weights)
+    ]
+
+    support_ids: Set[int] = set(active_ids)
+    for sp in active_rep_specs:
+        support_ids |= _rep_spec_support(sp)
+
+    # Effective supervised DOF accounting for tied consolidation groups and proposed representations
+    tied_savings = sum(len(g) - 1 for g in accepted_pos_groups)
+    effective_dof = max(0, len(active_ids) - tied_savings) + sum(_rep_spec_dof(sp) for sp in active_rep_specs)
 
     def _predict(F_new: np.ndarray) -> np.ndarray:
         F_new = np.asarray(F_new, dtype=np.float64)
         out = np.full(F_new.shape[0], float(b), dtype=np.float64)
         if active_ids:
             out = out + F_new[:, active_ids] @ weights
-        if active_int_pairs:
-            for (a, bp), wi in zip(active_int_pairs, int_weights):
-                col = ((F_new[:, a] - mu_orig[a]) / sd_orig[a]) * ((F_new[:, bp] - mu_orig[bp]) / sd_orig[bp])
-                out = out + float(wi) * col
+        if active_rep_specs:
+            Z_new = (F_new - mu_orig[None, :]) / sd_orig[None, :]
+            for sp, wi in zip(active_rep_specs, active_rep_weights):
+                out = out + float(wi) * _eval_rep_spec(sp, Z_new)
         return out
 
     return dict(
@@ -2269,6 +2888,9 @@ def _layer_cake_fit_gaussian_backtrack(
         bias=float(b),
         interaction_pairs=active_int_pairs,
         interaction_weights=int_weights,
+        proposed_features=proposed_features,
+        support_ids=sorted(support_ids),
+        effective_dof=int(effective_dof),
         tied_groups=tied_groups,
         n_layers=len(history),
         n_hypersphere_zeroed=int(n_hs_zeroed),
@@ -2306,8 +2928,8 @@ def layer_cake_fit_gaussian(
     hypersphere_compress: bool = True,
     backtrack: bool = False,
     allow_interactions: bool = False,
+    propose_representations: bool = False,
     consolidate: bool = True,
-    max_lookahead: int = 1,
     seed: int = 0,
 ) -> Dict[str, object]:
     """Clean Layer-Cake CMI peeling for continuous Gaussian regression.
@@ -2321,10 +2943,11 @@ def layer_cake_fit_gaussian(
       validation using 100% of ``N`` for CMI screening!), ``threshold_mode='max'``, and
       optionally ``soft_floor=True`` (Empirical-Bayes ``sigmoid((cmi - threshold) / temp)``
       shrinkage preventing hard 0/1 feature churn across shifted folds).
-    - **Hard / non-greedy structure (poisoned batches, misleading shortcuts, high-correlation
-      suppressor pairs, stepping stones):** set ``backtrack=True`` (keeps ``allow_interactions=False``
-      by default for minimal overhead and strict FWER; enable ``allow_interactions=True`` only
-      when pure multiplicative/XOR epistasis invisible to linear marginals is suspected).
+    - **Hard / non-greedy linear structure (poisoned batches, misleading shortcuts,
+      high-correlation suppressor pairs, stepping stones):** set ``backtrack=True``.
+    - **Structure invisible to 1D & low-order searches (multi-confounder linear suppressors,
+      rotated quadratics, radial energy/shells, regime-gated interactions, 2-XOR):** set
+      ``backtrack=True, propose_representations=True``.
 
     Parameters
     ----------
@@ -2339,18 +2962,22 @@ def layer_cake_fit_gaussian(
         ``pi_m = sigmoid((cmi_bits_m - threshold_m) / soft_floor_temp)`` tuned via LOO/Val.
     backtrack : bool, default False
         If True (and ``soft_floor=False``), activates selective structural backtracking:
-        sub-batch salvage on rejected layers, economical Val-gradient/weak-t adaptive-cost
-        backward drop-one, bounded 1-step provisional lookahead, high-correlation linear
-        suppressor pair rescue, correlated cluster rescue, and post-discovery weight-tying
-        consolidation (controlled by ``consolidate``).
+        sub-batch salvage on rejected layers, economical Val-gradient + unbiased-OLS adaptive-cost
+        backward drop-one (with paired-t outlier guard), high-correlation linear suppressor-pair
+        rescue, and joint multi-group post-discovery weight-tying consolidation.
     allow_interactions : bool, default False
-        When ``backtrack=True``, also enables budgeted pairwise multiplicative/XOR product
-        rescue (``x_a * x_b``) on stall (adds extra search cost and slight small-N FWER budget).
+        When ``backtrack=True`` and ``propose_representations=False``, enables budgeted pairwise
+        multiplicative/XOR product rescue (``x_a * x_b``) on stall.
+    propose_representations : bool, default False
+        When ``backtrack=True`` (or implies ``backtrack=True``), enables principled representation
+        proposal on stall: unsupervised Marchenko-Pastur spiked-PC factors / confounder-whitened
+        residuals (zero y-leakage) plus unified spectral residual-Hessian proposals (diagonal
+        quadratics, radial norm/step shells, bilinear pairs, rotated quadratics, regime gates)
+        calibrated by exact joint union-max permutation and gated by Val/LOO MDL.
     consolidate : bool, default True
-        When ``backtrack=True``, runs Phase 3 post-discovery weight-tying consolidation across
-        correlated same-sign active features whenever tying strictly improves validation NLL.
-    max_lookahead : int, default 1
-        Maximum number of provisional 1-step lookahead bridges attempted when ``backtrack=True``.
+        When ``backtrack=True``, runs Phase 3 joint multi-group post-discovery weight-tying
+        consolidation across clique-correlated same-sign active features whenever tying strictly
+        improves validation/LOO NLL.
     """
     if min_val_gain_bits < 0.0:
         raise ValueError(f"min_val_gain_bits must be >= 0.0, got {min_val_gain_bits}")
@@ -2375,12 +3002,12 @@ def layer_cake_fit_gaussian(
             threshold_mode, val_mode_used, soft_floor_temp, soft_floor_min_prob, seed,
         )
 
-    if backtrack:
+    if backtrack or propose_representations:
         return _layer_cake_fit_gaussian_backtrack(
             F_tr, y_tr, F_va, y_va, rule_bits, max_layers, per_layer_k, max_corr,
             l2_reg, min_val_gain_bits, use_kraft_round_tax, threshold_mode,
             val_mode_used, n_null, alpha, hypersphere_compress,
-            allow_interactions, consolidate, max_lookahead, seed,
+            allow_interactions, propose_representations, consolidate, seed,
         )
 
     active_ids: List[int] = []

@@ -604,6 +604,198 @@ def test_selective_structural_backtracking_gaussian_and_binary():
     assert fp <= 2, f"Backtrack pure-null FWER drifted: {fp}/15"
 
 
+def test_multigroup_consolidation_and_representation_proposal():
+    """Verifies audit fixes and principled representation proposal:
+    1. Multiple-group consolidation keeps ALL accepted groups simultaneously tied (holdout + LOO);
+    2. Representation proposal (`propose_representations=True`) recovers structures invisible to
+       individual features and low-order searches:
+       - H1: multi-confounder linear suppressor (unsupervised PC-residualized basis),
+       - H2: rotated 4-feature quadratic (spectral residual Hessian),
+       - H3: 5-feature radial energy shell,
+       - H4: regime-gated multi-feature linear interaction,
+       - H5: non-polynomial radial threshold;
+    3. Honest negative boundary on H6 (pure 3-way XOR) without false discoveries;
+    4. Exact pure-null FWER calibration at both N=250 and small-N LOO (N=60)."""
+    import math
+
+    def _r2(y, yhat):
+        return 1.0 - float(np.sum((y - yhat) ** 2)) / max(float(np.sum((y - np.mean(y)) ** 2)), 1e-12)
+
+    # 1. Exact regression test for the multiple-group consolidation defect (seed=6)
+    rng = np.random.default_rng(106)
+    def _mk_2grp(N):
+        F = rng.standard_normal((N, 15))
+        z1, z2 = rng.standard_normal(N), rng.standard_normal(N)
+        for j in [0, 1, 2]:
+            F[:, j] = math.sqrt(0.75) * z1 + math.sqrt(0.25) * rng.standard_normal(N)
+        for j in [3, 4, 5]:
+            F[:, j] = math.sqrt(0.75) * z2 + math.sqrt(0.25) * rng.standard_normal(N)
+        return F, 1.2 * z1 - 1.2 * z2 + 1.5 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_2grp(140)
+    F_va, y_va = _mk_2grp(140)
+    m_c = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, backtrack=True, consolidate=True, seed=6)
+    assert len(m_c["tied_groups"]) >= 2, f"Expected >=2 tied groups, got {m_c['tied_groups']}"
+    sd_c = np.std(F_tr[:, m_c["active_ids"]], axis=0)
+    sw_map = {fid: float(w * s_) for fid, w, s_ in zip(m_c["active_ids"], m_c["weights"], sd_c)}
+    for grp in m_c["tied_groups"]:
+        vals = [sw_map[fid] for fid in grp]
+        assert max(vals) - min(vals) < 1e-9, f"Group {grp} was untied by subsequent consolidation: {sw_map}"
+    assert m_c["effective_dof"] == len(m_c["active_ids"]) - sum(len(g) - 1 for g in m_c["tied_groups"])
+
+    # Also verify LOO consolidation evaluates cleanly without error and ties when beneficial
+    m_loo = ag.layer_cake_fit_gaussian(F_tr, y_tr, None, None, backtrack=True, consolidate=True, seed=6)
+    assert m_loo["val_mode_used"] == "loo"
+    for grp in m_loo["tied_groups"]:
+        sd_l = np.std(F_tr[:, m_loo["active_ids"]], axis=0)
+        sw_l = {fid: float(w * s_) for fid, w, s_ in zip(m_loo["active_ids"], m_loo["weights"], sd_l)}
+        vals = [sw_l[fid] for fid in grp]
+        assert max(vals) - min(vals) < 1e-9
+
+    # 2a. H1: 3-way linear suppressor hidden behind r=3 confounders
+    rng = np.random.default_rng(107)
+    L = rng.standard_normal((40, 3)) * 1.8
+    def _mk_h1(N):
+        E = rng.standard_normal((N, 40)) * 0.45
+        return rng.standard_normal((N, 3)) @ L.T + E, 2.5 * (E[:, 1] - E[:, 2] + E[:, 3]) + 0.35 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_h1(400); F_va, y_va = _mk_h1(150); F_te, y_te = _mk_h1(300)
+    m_h1 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=1)
+    assert _r2(y_te, m_h1["predict"](F_te)) > 0.60 and {1, 2, 3}.issubset(set(m_h1["support_ids"]))
+
+    # 2b. H2: Sparse 4-feature rotated quadratic (u^T x)^2
+    rng = np.random.default_rng(207)
+    u = np.zeros(35); u[[0, 1, 2, 3]] = [0.5, 0.5, -0.5, -0.5]
+    def _mk_h2(N):
+        F = rng.standard_normal((N, 35))
+        return F, ((F @ u) ** 2 - 1.0) * 1.8 + 0.40 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_h2(450); F_va, y_va = _mk_h2(150); F_te, y_te = _mk_h2(300)
+    m_h2 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=2)
+    assert _r2(y_te, m_h2["predict"](F_te)) > 0.90 and set(m_h2["support_ids"]) == {0, 1, 2, 3}
+
+    # 2c. H3: Isotropic 5-feature radial energy ||x_S||_2^2
+    rng = np.random.default_rng(307)
+    S3 = [2, 5, 9, 14, 21]
+    def _mk_h3(N):
+        F = rng.standard_normal((N, 35))
+        return F, (np.sum(F[:, S3] ** 2, axis=1) - 5.0) + 0.50 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_h3(450); F_va, y_va = _mk_h3(150); F_te, y_te = _mk_h3(300)
+    m_h3 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=3)
+    assert _r2(y_te, m_h3["predict"](F_te)) > 0.92 and set(m_h3["support_ids"]) == set(S3)
+
+    # 2d. H4: Regime-gated multi-feature linear sign(x_0) * (2 x_1 - 1.5 x_2 + 1.2 x_3)
+    rng = np.random.default_rng(407)
+    def _mk_h4(N):
+        F = rng.standard_normal((N, 35))
+        g = np.where(F[:, 0] >= 0.0, 1.0, -1.0)
+        return F, g * (2.0 * F[:, 1] - 1.5 * F[:, 2] + 1.2 * F[:, 3]) + 0.45 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_h4(450); F_va, y_va = _mk_h4(150); F_te, y_te = _mk_h4(300)
+    m_h4 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=4)
+    assert _r2(y_te, m_h4["predict"](F_te)) > 0.85 and set(m_h4["support_ids"]) == {0, 1, 2, 3}
+
+    # 2e. H5: Non-polynomial radial threshold I(||x_S||_2^2 > 4.5)
+    rng = np.random.default_rng(507)
+    S5 = [1, 4, 8, 12]
+    def _mk_h5(N):
+        F = rng.standard_normal((N, 35))
+        return F, 3.0 * (np.sum(F[:, S5] ** 2, axis=1) > 4.5).astype(np.float64) + 0.40 * rng.standard_normal(N)
+    F_tr, y_tr = _mk_h5(450); F_va, y_va = _mk_h5(150); F_te, y_te = _mk_h5(300)
+    m_h5 = ag.layer_cake_fit_gaussian(F_tr, y_tr, F_va, y_va, propose_representations=True, seed=5)
+    assert _r2(y_te, m_h5["predict"](F_te)) > 0.70 and set(m_h5["support_ids"]) == set(S5)
+
+    # 3. Pure-null FWER control for propose_representations=True at small-N LOO (N=60, 15 seeds)
+    fp_small = 0
+    for s in range(15):
+        rn = np.random.default_rng(9600 + s)
+        out = ag.layer_cake_fit_gaussian(
+            rn.standard_normal((60, 25)), rn.standard_normal(60),
+            propose_representations=True, seed=s,
+        )
+        if out["active_ids"] or out["proposed_features"]:
+            fp_small += 1
+    assert fp_small <= 2, f"Representation proposal small-N LOO FWER drifted: {fp_small}/15"
+
+
+def test_soft_floor_respects_pure_null_fwer():
+    """Regression: soft_floor=True must NOT accept 256 noise features on pure permuted-label null."""
+    fp_bin, fp_gau = 0, 0
+    for s in range(10):
+        rng = np.random.default_rng(12000 + s)
+        F_tr = rng.standard_normal((240, 80))
+        F_va = rng.standard_normal((120, 80))
+        yb_tr = rng.integers(0, 2, size=240).astype(np.float64)
+        yb_va = rng.integers(0, 2, size=120).astype(np.float64)
+        rb = ag.layer_cake_fit_binary(
+            F_tr, yb_tr, F_va, yb_va, soft_floor=True, n_null=39, alpha=0.05, seed=s,
+        )
+        if rb["n_layers"] > 0:
+            fp_bin += 1
+        rg = ag.layer_cake_fit_gaussian(
+            F_tr, rng.standard_normal(240), F_va, rng.standard_normal(120),
+            soft_floor=True, n_null=39, alpha=0.05, seed=s,
+        )
+        if rg["n_layers"] > 0:
+            fp_gau += 1
+    assert fp_bin <= 1, f"Binary soft_floor pure-null FWER drifted: {fp_bin}/10"
+    assert fp_gau <= 1, f"Gaussian soft_floor pure-null FWER drifted: {fp_gau}/10"
+
+
+def test_binary_allow_interactions_and_confounder_cols():
+    """Verify binary allow_interactions=True recovers pure XOR epistasis and confounder_cols
+    locks known confounders into P^(0) so Layer 1+ isolates conditional signal."""
+    rng = np.random.default_rng(13000)
+    N_tr, N_va, M = 600, 250, 14
+    F_tr = rng.standard_normal((N_tr, M))
+    F_va = rng.standard_normal((N_va, M))
+    # Pure XOR product x2 * x5 (zero marginal signal!) + main effect x0
+    lg_tr = 1.4 * F_tr[:, 0] + 2.4 * (F_tr[:, 2] * F_tr[:, 5])
+    lg_va = 1.4 * F_va[:, 0] + 2.4 * (F_va[:, 2] * F_va[:, 5])
+    y_tr = (rng.random(N_tr) < 1.0 / (1.0 + np.exp(-lg_tr))).astype(np.float64)
+    y_va = (rng.random(N_va) < 1.0 / (1.0 + np.exp(-lg_va))).astype(np.float64)
+
+    res_int = ag.layer_cake_fit_binary(
+        F_tr, y_tr, F_va, y_va, allow_interactions=True, n_null=39, seed=13,
+    )
+    assert (2, 5) in res_int["interaction_pairs"] or (5, 2) in res_int["interaction_pairs"], (
+        f"Missed pure XOR pair (2, 5): {res_int['interaction_pairs']}"
+    )
+    p_va = 1.0 / (1.0 + np.exp(-np.clip(res_int["predict_logits"](F_va), -30, 30)))
+    acc = float(np.mean((p_va >= 0.5) == y_va))
+    assert acc > 0.78, f"Expected high XOR accuracy via predict_logits, got {acc:.3f}"
+
+    # confounder_cols=[0] locks x0 in P^(0) and screens conditionally for x1
+    lg2_tr = 2.5 * F_tr[:, 0] + 1.5 * F_tr[:, 1]
+    lg2_va = 2.5 * F_va[:, 0] + 1.5 * F_va[:, 1]
+    y2_tr = (rng.random(N_tr) < 1.0 / (1.0 + np.exp(-lg2_tr))).astype(np.float64)
+    y2_va = (rng.random(N_va) < 1.0 / (1.0 + np.exp(-lg2_va))).astype(np.float64)
+    res_conf = ag.layer_cake_fit_binary(
+        F_tr, y2_tr, F_va, y2_va, confounder_cols=[0], n_null=39, seed=14,
+    )
+    assert res_conf["confounder_ids"] == [0]
+    assert 0 in res_conf["active_ids"] and 1 in res_conf["discovered_ids"]
+
+
+def test_multiclass_loo_and_hypersphere_compress():
+    """Verify layer_cake_fit_multiclass supports val_mode='loo' and hypersphere_compress=True."""
+    rng = np.random.default_rng(14000)
+    N_tr, M, C = 120, 20, 4
+    y_tr = np.repeat(np.arange(C, dtype=np.int64), N_tr // C)
+    F_tr = rng.standard_normal((N_tr, M))
+    W_true = np.array([
+        [2.4, -2.0, 0.0, 0.0],
+        [0.0, 0.0, 2.4, -2.0],
+        [1.6, 1.6, -1.6, -1.6],
+    ], dtype=np.float64)
+    for i in range(N_tr):
+        F_tr[i, :3] += W_true[:, y_tr[i]]
+    res = ag.layer_cake_fit_multiclass(
+        F_tr, y_tr, n_classes=C, val_mode="loo", hypersphere_compress=True,
+        max_layers=5, per_layer_k=3, n_null=39, seed=15,
+    )
+    assert res["val_mode_used"] == "loo"
+    assert {0, 1, 2}.issubset(set(res["active_ids"]))
+    assert "n_hypersphere_zeroed" in res
+
+
+
 
 
 

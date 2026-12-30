@@ -1,135 +1,97 @@
-# Selective Structural Backtracking in Layer-Cake: Experimental Evaluation
+# Layer-Cake Selective Structural Backtracking & Representation Proposal: Evaluation Report
 
-> **Scope & framing:** Controlled empirical evaluation of selective structural backtracking
-> (`backtrack=True`) vs. the existing forward Layer-Cake + Joint Back-Solve solver
-> (`backtrack=False`) in `autoseed_graph.layer_cake`. All results below are reproducible via
-> `PYTHONPATH=. python3 benchmarks/layer_cake_backtracking_benchmark.py` (with optional
-> `--yeast /tmp/yeast_real_data/deboer_glu.txt.gz`). Negative and near-neutral results are
-> preserved alongside positive results for independent evaluation.
-
----
-
-## 1. Research Question & Architecture
-
-The forward Layer-Cake solver (`layer_cake_fit_gaussian` / `layer_cake_fit_binary`) performs
-iterative residual CMI peeling with permutation/score null floors, Joint Back-Solve, and
-validation-NLL early stopping. We tested whether **selective, cost-accounted structural
-backtracking** improves held-out prediction when early greedy decisions exclude better models,
-without degrading well-conditioned tasks or inflating pure-null FWER.
-
-When `backtrack=True` (opt-in; default remains `False`), the solver adds four bounded
-reconsideration mechanisms and separates **discovery** from **post-discovery consolidation**:
-
-1. **Signal A — Sub-batch salvage on rejected layers:** When a candidate batch of size $k > 1$
-   worsens validation NLL (e.g., genuine features batched with shifted impostors), individual
-   candidates are evaluated sequentially and accepted only if they beat the Kraft selection tax
-   $\log_2(k + 1)$ bits.
-2. **Signal B — Economical adaptive-cost backward drop-one:** After accepting a layer, at most
-   8 active features are probed: up to 6 flagged by an $O(N_{\text{va}} K)$ validation-gradient
-   pre-filter ($w_j \cdot \partial L_{\text{va}}/\partial w_j > 0$, using hold-out or analytical
-   PRESS LOO residuals) unioned with up to 6 weak conditional features ($|t_{\text{OLS}, j}| < 2.0$,
-   computed from unbiased OLS rather than L2-shrunk Ridge so correlated shortcuts cannot hide
-   behind Ridge weight-sharing). Eviction requires either:
-   - **Active impostor:** drop improves validation NLL by more than $\log_2(n_{\text{probed}} + 1)$
-     bits **and** passes a heteroscedasticity-robust paired-$t$ test across validation samples
-     ($t_{\text{paired}} \ge \max(2.0, \sqrt{2 \ln(n_{\text{probed}} + 1)})$), preventing
-     heavy-tail outliers from evicting strong real features; or
-   - **Conditionally redundant shortcut:** $|t_{\text{OLS}, j}| < 2.0$ and drop strictly lowers
-     validation NLL, unless a positively correlated same-sign active sibling ($r \ge 0.45$)
-     improves validation more under weight tying than under dropping.
-   Evicted IDs enter `evicted_ban` to prevent ping-pong re-entry.
-3. **Signal C — Bounded provisional lookahead (`max_lookahead=1`):** When the top CMI candidate
-   worsens immediate validation NLL, at most one provisional 1-step bridge is screened and
-   accepted only if the joint pair beats validation NLL by $> 2.0$ bits.
-4. **Signal D — Stall-only higher-order rescues:** Triggered only after 1D peeling stalls:
-   - **D1 (High-correlation linear suppressor pairs):** 2-DOF orthonormal-projection CMI screen
-     restricted to pairs with $|r_{ab}| \ge 0.45$ (top 48 pairs; linear suppression is
-     mathematically impossible for orthogonal pairs), calibrated by exact permutation null plus
-     `+2.0` bits branch tax (max 2 triggers).
-   - **D2 (Sub-floor correlated cluster rescue):** Screens sign-aligned correlated inactive
-     components (size $\ge 3$) with `+2.0` bits branch tax (max 1 trigger).
-   - **D3 (Opt-in `allow_interactions=True`):** Budgeted pairwise product screen ($x_a x_b$) with
-     `+2.5` bits branch tax (max 2 triggers). Kept `False` by default due to runtime and small-$N$
-     FWER trade-offs documented below.
-5. **Phase 3 — Post-discovery consolidation (`consolidate=True`):** After discovery finishes,
-   positively correlated same-sign active features ($r \ge 0.45$) are tested for shared
-   standardized weight tying and consolidated only when tying strictly lowers validation NLL.
-   Distinct correlated features with opposing effects (`T6b`) are never merged.
+> **Scope & framing:** Controlled empirical evaluation of (1) audit fixes & simplifications to
+> selective structural backtracking (`backtrack=True`) and (2) principled representation proposal
+> (`propose_representations=True`) for structures invisible to individual features and low-order
+> searches. All results are reproducible via
+> `PYTHONPATH=. python3 benchmarks/layer_cake_backtracking_benchmark.py --baselines --yeast /tmp/yeast_real_data/deboer_glu.txt.gz`.
+> Negative and near-neutral results are preserved prominently alongside gains for independent evaluation.
 
 ---
 
-## 2. Locked Matched-Budget Scoreboard
+## 1. Audit Investigation & Simplifications
 
-### 2.1 Statistical Cost of Adaptive Selection (Pure-Null FWER, 30 seeds each)
-
-| Solver | Null $N=400, M=40$ (FP/30, mean ms) | Null $N=60, M=25$ LOO (FP/30, mean ms) |
-|---|---:|---:|
-| `Forward_Base` (`backtrack=False`) | `0/30` (1.9 ms) | `1/30` (0.7 ms) |
-| `BT_Linear` (`backtrack=True, consolidate=False`) | `0/30` (1.7 ms) | `1/30` (1.0 ms) |
-| `BT_Lin+Consol` (`backtrack=True, consolidate=True`) | `0/30` (2.2 ms) | `1/30` (1.0 ms) |
-| `BT_+Interact` (`backtrack=True, allow_interactions=True`) | `0/30` (5.3 ms) | `2/30` (2.5 ms) |
-
-Linear backtracking (`BT_Lin+Consol`) exhibits **zero observed FWER inflation** relative to
-forward Layer-Cake (`0/30` at $N=400$, `1/30` at $N=60$) at `1.15–1.4×` wall time. Enabling
-pairwise interactions (`allow_interactions=True`) increases null runtime `~2.8–3.6×` and nudges
-small-$N$ empirical FWER from `1/30` (3.3%) to `2/30` (6.7%), justifying keeping
-`allow_interactions=False` by default.
-
-### 2.2 Progressive Counterexample Suite (5-seed mean: Test $R^2$ / traps kept / wall ms)
-
-| Task | `Forward_Base` | `BT_Linear` | `BT_Lin+Consol` | `BT_+Interact` | `SoftFloor_EB` | Outcome |
-|---|---:|---:|---:|---:|---:|---|
-| `T1_Additive` | `+0.951` (t=0.0, 2.0ms) | `+0.951` (t=0.0, 3.0ms) | `+0.951` (t=0.0, 3.0ms) | `+0.951` (t=0.0, 6.7ms) | `+0.948` (t=0.0, 3.0ms) | No regression |
-| `T2a_PoisonCoattail` | `+0.649` (t=5.0, 2.0ms) | **`+0.914`** (t=0.0, 4.5ms) | **`+0.914`** (t=0.0, 4.5ms) | `+0.914` (t=0.0, 7.8ms) | `+0.648` (t=5.0, 2.7ms) | **+0.265** (5/5 impostors evicted) |
-| `T2b_PoisonRejected` | `+0.781` (t=4.6, 2.4ms) | **`+0.949`** (t=0.0, 4.5ms) | **`+0.949`** (t=0.0, 4.5ms) | `+0.949` (t=0.0, 8.0ms) | `+0.779` (t=5.0, 2.7ms) | **+0.168** (salvage + eviction) |
-| `T3_ShortcutShift` | `+0.969` (t=1.0, 1.9ms) | **`+0.985`** (t=0.0, 2.8ms) | **`+0.985`** (t=0.0, 2.8ms) | `+0.985` (t=0.0, 6.5ms) | `+0.918` (t=1.0, 2.6ms) | **+0.016** (shortcut evicted 5/5) |
-| `T4_Suppressor96` | `+0.153` (t=0.0, 1.2ms) | **`+0.760`** (t=0.0, 3.6ms) | **`+0.760`** (t=0.0, 3.6ms) | `+0.760` (t=0.0, 6.9ms) | `+0.341` (t=0.0, 2.6ms) | **+0.607** (high-corr 2-DOF pair) |
-| `T5_SteppingStone` | `+0.732` (t=0.0, 2.3ms) | **`+0.916`** (t=0.0, 3.6ms) | **`+0.916`** (t=0.0, 3.5ms) | `+0.916` (t=0.0, 6.9ms) | `+0.677` (t=0.0, 2.3ms) | **+0.184** (1-step bridge) |
-| `T6a_SubfloorGroup` | `+0.206` (t=0.0, 1.7ms) | `+0.183` (t=0.0, 3.9ms) | `+0.187` (t=0.0, 4.5ms) | `+0.187` (t=0.0, 5.9ms) | **`+0.208`** (t=0.0, 2.2ms) | **Negative (-0.019)** — see §3 |
-| `T6b_OpposingPair` | `+0.959` (t=0.0, 2.1ms) | `+0.959` (t=0.0, 2.9ms) | `+0.959` (t=0.0, 2.9ms) | `+0.959` (t=0.0, 6.6ms) | `+0.942` (t=0.0, 2.6ms) | Distinct structure preserved |
-| `T7_RarePlusXOR` | `+0.148` (t=0.0, 1.8ms) | `+0.148` (t=0.0, 2.2ms) | `+0.148` (t=0.0, 2.2ms) | **`+0.902`** (t=0.0, 10.7ms) | `+0.158` (t=0.0, 2.4ms) | **+0.754** (opt-in interactions) |
-
-### 2.3 Real Biological Regression (`T8`: Intact 80-bp Yeast Promoters, `deboer_glu.txt.gz`)
-
-Strictly intact 80-bp cores (`len == 110 -> seq[17:97]`), zero padding, canonical reverse-complement
-deduplication before splitting (`N_tr=4,819`, `N_va=1,606`, `N_te=1,608`, `M=2,080` canonical 6-mers;
-`max_layers=10, per_layer_k=8`):
-
-| Solver | Val $R^2$ | Test $R^2$ | Test $q_{99}$ | Catastrophic $>6$ | Active $k$ | Wall Time | Reconsideration Events |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `Forward_Base` | `0.4615` | `0.4543` | `6.88` | `3.73%` | `80` | `1.96 s` | `[]` |
-| `BT_Lin+Consol` | `0.4652` | `0.4550` | `6.91` | `3.86%` | `79` | `2.29 s` | `['backward_evict(1161)']` |
+1. **Multiple-group consolidation defect (reproduced and fixed):**
+   - *Defect:* In Phase 3 consolidation, each subsequent candidate group rebuilt `other_idx` from
+     individual untied active columns, silently untying all previously accepted groups while
+     `tied_groups` still listed them (e.g., on a 2-group synthetic test, `tied_groups=[[1, 0, 2], [5, 3]]`
+     had standardized weights `{1: 0.443, 0: 0.479, 2: 0.219, 5: -0.454, 3: -0.454}`).
+     Separately, in `val_mode="loo"`, `_eval_val_gaussian` ignored tied weights and evaluated
+     untied LOO on `F_tr_aug`.
+   - *Fix:* Maintain `accepted_pos_groups` across iterations, construct `Z_tr_tie` from
+     `[free_cols] + [proto(g) for g in accepted_pos_groups + [grp]]` so all accepted groups stay
+     simultaneously tied, enforce clique-correlation (`all(C_act[m, j] >= 0.45)`), and evaluate
+     exact LOO on `Z_tr_tie` in LOO mode (verified on the exact failing seed:
+     `{1: 0.3747, 0: 0.3747, 2: 0.3747, 5: -0.4574, 3: -0.4574}`, `effective_dof = 2`).
+2. **Redundancy of provisional lookahead & ad-hoc cluster rescue (confirmed and simplified):**
+   - *Finding:* Ablating `max_lookahead=1` vs. `max_lookahead=0` across `T1–T6b` gave **identical**
+     Test $R^2$ to 4 decimal places on every task (including `T5_SteppingStone`: `+0.9162` with
+     `4.6` solves vs. `4.8` solves), because in linear regression a Val-negative stepping stone
+     requires feature correlation, which 2-DOF suppressor-pair screening already resolves directly.
+     Similarly, ad-hoc `_screen_cluster_prototypes_gaussian` (`group_rescue`) never fired on
+     `T1–T8`.
+   - *Simplification:* Removed provisional lookahead and ad-hoc `group_rescue` from Gaussian
+     backtracking (reducing code complexity and solve overhead).
 
 ---
 
-## 3. Preserved Negative, Neutral & Failure-Mode Findings
+## 2. When Backtracking Is Sufficient vs. When a New Representation Must Be Proposed
 
-1. **Negative result on `T6a_SubfloorGroup` (`+0.206 -> +0.187`):** When a weak latent factor is
-   spread across 6 noisy correlated features at low SNR ($N_{\text{tr}}=140$), hard discrete
-   selection plus backward reconsideration occasionally drops or fails to rescue weak copies,
-   trailing both forward selection (`+0.206`) and Empirical-Bayes smooth shrinkage (`SoftFloor_EB`,
-   `+0.208`). Consolidation recovers part of the gap (`+0.183 -> +0.187`), but `soft_floor=True`
-   remains the stronger choice for low-SNR correlated weak-signal regimes.
-2. **Near-neutral result on real yeast 6-mers (`T8`):** On large-$N$ well-conditioned additive
-   6-mer regression, backtracking adds `+0.33 s` (`+17%` wall time), moves Test $R^2$ by
-   `+0.0007` (`0.4543 -> 0.4550`), and slightly widens tail error (`q99: 6.88 -> 6.91`,
-   `cat>6: 3.73% -> 3.86%`). Forward Layer-Cake + Joint Back-Solve is already near-sufficient on
-   well-conditioned additive tasks.
-3. **Two failure modes discovered during development and explicitly fixed:**
-   - **Validation-hill-climbing & heavy-tail outlier eviction (caught on `T8`):** An earlier
-     unconstrained backward-drop pass (testing all $K$ features with zero adaptive tax) overfit
-     validation and dropped yeast Test $R^2$ from `0.4529 -> 0.4438`. Even with the
-     $\log_2(n_{\text{probed}}+1)$ bit tax, heavy-tailed GC repeat 6-mers (`CCCCGG`, `CGCGCC`,
-     training $|t| > 5$) still triggered raw Gaussian-NLL bit swings $> 3$ bits from 2–3 outlier
-     sequences (`paired_t = +0.73`), causing Test $R^2$ to drop `0.4543 -> 0.4387`. Adding the
-     heteroscedasticity-robust paired-$t$ validation guard eliminated these false evictions
-     completely while keeping 100% impostor rejection on `T2a/T2b`.
-   - **Ridge-shrinkage masking of redundant shortcuts (caught on `T3`):** Computing backward
-     $t$-statistics from L2-shrunk Ridge weights inflated the completely redundant Layer-1
-     shortcut's apparent $|t|$ to `4.1–6.5` (because Ridge prefers spreading weight across
-     correlated proxies). Switching the conditional redundancy test to unbiased OLS partial
-     $t$-statistics ($K < N_{\text{tr}} - 5$) restored 5/5 shortcut eviction on `T3`
-     (`+0.969 -> +0.985`, traps `1.0 -> 0.0`).
-4. **Interaction search trade-off (`T7` vs. `T0b`):** Pairwise multiplicative rescue lifts pure
-   XOR from `+0.148 -> +0.902`, but costs `~3×` runtime and raises small-$N$ null false-positive
-   rate (`1/30 -> 2/30`), so it is strictly opt-in (`allow_interactions=False`).
+| Regime | Example Tasks | Sufficient Mechanism | Why |
+|---|---|---|---|
+| **Well-conditioned additive** | `T1_Additive`, `T8_Yeast (L=10)` | Forward Layer-Cake (`backtrack=False`) | Marginals align with conditional signal; greedy peeling + Joint Back-Solve is already near-sufficient. |
+| **Mis-ordered / corrupted linear span** | `T2a/T2b` (poisoned batches), `T3` (shifted shortcut), `T4` ($\rho=0.96$ suppressor), `T5` (stepping stone) | Selective Backtracking (`backtrack=True`) | Signal lives in the linear span of existing columns; sub-batch salvage, Val-gradient + unbiased-OLS backward eviction (with paired-$t$ outlier guard), and correlated 2-DOF pair screening suffice. |
+| **Confounder-masked multi-way linear ($r \ge 2$)** | `H1_MultiConf` (3-way contrast behind 3 confounders) | Unsupervised Spiked-PC Representation (`propose_representations=True`) | 2-feature pairs cannot cancel $\ge 2$ confounders. Unsupervised Marchenko-Pastur spiked-PC projection $X_{\perp} = Z - Z V_r V_r^\top$ uses zero $y$-information (exact permutation FWER) and exposes the contrast. |
+| **2nd-order nonlinear / subspace / regime-gated** | `T7` (2-XOR), `H2` (rotated quadratic), `H3` (radial energy), `H4` (regime-gated linear), `H5` (radial threshold), `T8_Yeast (L=25)` | Spectral Residual-Hessian Representation (`propose_representations=True`) | Every 1D linear marginal is $0$; linear backtracking has $R^2 = 0$. Residual Hessian $H_r = \frac{1}{N} Z^\top \text{diag}(\tilde{r}) Z$ calibrated by exact joint union-max permutation across `(diag, off, spec)` proposes compact `radial_norm`, `radial_step`, `bilinear_pair`, `quad_subspace`, or `regime_gate` features gated by Val/LOO MDL. |
+| **Higher-order balanced parity ($k \ge 3$)** | `H6_3WayXOR` ($x_0 x_1 x_2$ on uniform $\pm 1$) | **Neither backtracking nor $O(NM^2)$ spectral proposals** | Exact SQ / 2nd-moment barrier ($I(y; x_j)=I(y; x_a, x_b)=0$, $H_r = 0$). Requires $O(M^3)$ combinatorial search or domain/graph locality priors. |
+
+---
+
+## 3. Five-Axis Matched-Budget Evaluation
+
+### 3.1 False Discoveries (Pure-Null FWER, 30 seeds each)
+
+| Solver | Null $N=400, M=40$ | Null $N=60, M=25$ (LOO) | Spiked-$X$ Null ($r=3, N=300$) |
+|---|---:|---:|---:|
+| `Forward` (`backtrack=False`) | `0/30` (1.6 ms) | `1/30` (0.7 ms) | — |
+| `BT_Clean` (`backtrack=True`) | `0/30` (1.8 ms) | `1/30` (1.0 ms) | — |
+| `BT+RepProp` (`propose_representations=True`) | **`0/30`** (11.0 ms) | **`1/30`** (4.5 ms) | **`0/30`** |
+
+> **Calibration note:** An earlier prototype calibrated the 3 Hessian channels separately at `alpha=0.05`, causing `N=60` null FWER to drift to `4/30` (13.3%). Replacing separate thresholds with exact joint union-max standardized permutation across `(diag, off, spec)` at `alpha / 2` restored exact null calibration (`1/30` at $N=60$, `0/30` at $N=400$, `0/30` on spiked-$X$ null).
+
+### 3.2 Predictive Performance, Structural Recovery & Description Length (5-seed mean: Test $R^2$ / Support F1 / $k_{\text{eff}}$)
+
+| Task | `Forward` | `BT_Clean` | `BT+RepProp` | `LassoCV` | `RidgeCV` | `RF` | `GBR` | `MLP` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `T2a_Poison` | `+0.65` F0.44 k7 | **`+0.91` F1.00 k2** | **`+0.91` F1.00 k2** | `+0.65` F0.28 k14 | `+0.65` F0.11 k35 | `+0.68` F0.75 k>9k | `+0.65` F0.69 k1681 | `+0.79` F0.00 k4417 |
+| `T4_Suppr96` | `+0.15` F0.20 k0 | `+0.76` **F1.00 k2** | `+0.76` **F1.00 k2** | **`+0.83`** F0.15 k25 | `+0.82` F0.11 k35 | `+0.14` F0.68 k>9k | `+0.36` F0.83 k1659 | `-0.10` F0.00 k4417 |
+| `T5_StepStone` | `+0.73` F0.80 k2 | `+0.92` **F1.00 k2** | `+0.92` **F1.00 k2** | **`+0.93`** F0.17 k22 | `+0.93` F0.12 k30 | `+0.42` F0.96 k>9k | `+0.48` F1.00 k1709 | `+0.23` F0.00 k4097 |
+| `T6a_Subfloor` | **`+0.21` F0.98 k6** | `+0.19` F0.74 k4 | `+0.19` F0.74 k4 | `+0.17` F0.66 k6 | `+0.17` F0.26 k40 | `+0.13` F0.72 k>9k | `+0.02` F0.47 k1578 | `+0.05` F0.00 k4737 |
+| `T7_RareXOR` | `+0.15` F0.50 k1 | `+0.15` F0.50 k1 | **`+0.92` F1.00 k3** | `+0.16` F0.39 k4 | `+0.14` F0.21 k25 | `+0.17` F0.28 k>9k | `+0.23` F0.38 k1697 | `+0.78` F0.00 k3777 |
+| `H1_MultiConf` | `+0.01` F0.10 k0 | `+0.47` F0.56 k6 | `+0.72` **F0.59 k11** | **`+0.87`** F0.16 k36 | **`+0.87`** F0.14 k40 | `+0.04` F0.68 k>9k | `+0.07` F0.47 k1726 | `+0.22` F0.00 k4737 |
+| `H2_RotQuad` | `-0.00` F0.00 k0 | `-0.00` F0.00 k0 | **`+0.97` F1.00 k11** | `-0.01` F0.16 k0 | `-0.02` F0.21 k35 | `+0.21` F0.94 k8438 | `+0.34` F0.96 k1646 | `+0.26` F0.00 k4417 |
+| `H3_RadialShl` | `-0.01` F0.00 k0 | `-0.01` F0.00 k0 | **`+0.98` F1.00 k3** | `-0.01` F0.00 k0 | `-0.02` F0.25 k35 | `+0.58` F1.00 k>9k | `+0.81` F1.00 k1756 | `+0.05` F0.00 k4417 |
+| `H4_RegimeGt` | `-0.00` F0.00 k0 | `-0.00` F0.00 k0 | **`+0.93` F1.00 k4** | `-0.00` F0.00 k0 | `-0.01` F0.21 k35 | `+0.13` F0.79 k>9k | `-0.05` F0.72 k1595 | `+0.02` F0.00 k4417 |
+| `H5_RadThresh` | `-0.00` F0.00 k0 | `-0.00` F0.00 k0 | **`+0.80` F1.00 k2** | `-0.00` F0.05 k1 | `-0.01` F0.21 k35 | `+0.55` F1.00 k>9k | `+0.56` F1.00 k1694 | `-0.04` F0.00 k4417 |
+| `H6_3WayXOR` | `-0.01` F0.00 k0 | `-0.01` F0.00 k0 | `-0.01` F0.00 k0 | `-0.01` F0.00 k2 | `-0.01` F0.21 k25 | **`+0.14`** F0.72 k>9k | `-0.01` F0.24 k1800 | `-0.08` F0.00 k3777 |
+
+*Mean wall-clock cost per task:* `Forward` 1.2 ms, `BT_Clean` 2.8 ms, `RidgeCV` 2.6 ms, `BT+RepProp` ~20 ms, `MLP` 79 ms, `LassoCV` 85 ms, `RF` 363 ms, `GBR` 375 ms.
+
+### 3.3 Real Biological Regression (`T8`: Intact 80-bp Yeast Promoters, `deboer_glu.txt.gz`, `N_tr=4,819, M=2,080` 6-mers)
+
+| Budget | Solver | Val $R^2$ | Test $R^2$ | $k_{\text{eff}}$ | Wall Time | Proposed Representations |
+|---|---|---:|---:|---:|---:|---|
+| `max_layers=10` | `Forward` | `0.4615` | `0.4543` | `80` | `1.80 s` | `0` |
+| `max_layers=10` | `BT_Clean` | `0.4652` | `0.4550` | `79` | `2.35 s` | `0` |
+| `max_layers=10` | `BT+RepProp` | `0.4652` | `0.4550` | `79` | `2.30 s` | `0` (never triggered before stall) |
+| `max_layers=25` (natural stall) | `Forward` | `0.4745` | `0.4635` | `82` | `2.17 s` | `0` (stopped at L12) |
+| `max_layers=25` (natural stall) | `BT+RepProp` | **`0.4859`** | **`0.4688`** | `84` | `3.71 s` | `1` (`radial_step` over 8 6-mers, `+0.0053` Test $R^2$ for `+2` DOF) |
+
+---
+
+## 4. Preserved Negative & Trade-Off Findings
+
+1. **`H6_3WayXOR` (honest SQ negative boundary):** `BT+RepProp` returns `-0.007` ($k_{\text{eff}}=0$, zero false discoveries), confirming that pure uniform 3-way parity is invisible to both backtracking and $O(NM^2)$ spectral proposals (while Lasso, Ridge, GBR, and MLP also fail at `-0.08..-0.01`, and only deep RF trees obtain `+0.14` with >9,000 nodes).
+2. **`H1_MultiConf` vs. dense Ridge/Lasso:** Unsupervised PC residualization lifts Layer-Cake from `+0.01` (`Forward`) and `+0.47` (`BT_Clean`) to `+0.72` with much higher structural precision (`F1=0.59, k=11`), but still trails dense `RidgeCV`/`LassoCV` (`+0.87, k=36–40, F1=0.14–0.16`), because dense L2/L1 models can cancel the 3 shared confounders using all 40 features simultaneously whereas finite-sample PCA mixes small amounts of residual signal into the top-3 PCs.
+3. **`T6a_SubfloorGroup`:** Hard discrete selection (`+0.19`) still slightly trails forward (`+0.21`) and `soft_floor=True` (`+0.21`).
+4. **`T8` at `max_layers=10`:** Near-neutral before 1D peeling stalls (`0.4543 → 0.4550`, slightly wider tail `q99: 6.88 → 6.91`); representation proposal only helps after 1D linear peeling reaches its natural sampling floor (`L=25`: `0.4635 → 0.4688`).
