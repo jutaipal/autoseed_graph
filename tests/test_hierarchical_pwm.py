@@ -203,3 +203,88 @@ def test_count_space_hypersphere_subtraction_eliminates_null_f03_and_preserves_s
     )
     assert m["hypersphere_compression"] is not None
     assert m["hypersphere_compression"]["space"] == "count"
+
+
+def test_multiscale_l0_repprop_and_anchored_3way_dna():
+    """Verify opt-in Level-0 multi-scale composition, Level-2b spectral RepProp, and
+    Level-3 motif-anchored 3-way composition inside `fit_hierarchical_pwm`:
+    1. Pure-null DNA: exact permutation gate keeps L0 inactive and returns 0 features;
+    2. Chromatin-gated nonlinear DNA (GC saturation + pioneer motif gating): multiscale_l0 +
+       propose_representations beats baseline Crystal PWM by > +0.15 Test R^2;
+    3. 3-motif DNA enhanceosome (weak individual motifs + strong 3-way synergy): anchored_3way
+       recovers the 3-motif triple and beats 2nd-order-only Crystal."""
+    rng = np.random.default_rng(2028)
+    _r2 = lambda y, yh: 1.0 - float(np.sum((y - yh) ** 2)) / max(float(np.sum((y - np.mean(y)) ** 2)), 1e-12)
+
+    # 1. Pure-null DNA check (must NOT trigger L0, L1, RepProp, or 3-way!)
+    null_seqs = rng.integers(0, 4, size=(400, 50), dtype=np.int32)
+    null_y = rng.standard_normal(400)
+    m_null = ag.fit_hierarchical_pwm(
+        null_seqs[:300], null_y[:300], null_seqs[300:], null_y[300:],
+        multiscale_l0=True, propose_representations=True, anchored_3way=True,
+        max_l2_bipartite=0, max_l2_epistasis=0, n_null=39, seed=1,
+    )
+    assert not m_null["l0_active"] and m_null["n_crystal_features"] == 0
+    assert m_null["rep_prop_model"] is None and m_null["anchored_3way_model"] is None
+
+    # 2. Nonlinear chromatin-gated pioneer DNA (GC^2 saturation + GC * Reb1 pioneer epistasis!)
+    N, L = 1200, 60
+    gc_p = rng.uniform(0.20, 0.80, size=N)
+    ints = np.empty((N, L), dtype=np.int32)
+    for i in range(N):
+        p_at = 0.5 * (1.0 - gc_p[i])
+        p_gc = 0.5 * gc_p[i]
+        ints[i] = rng.choice(4, size=L, p=[p_at, p_gc, p_gc, p_at])
+    reb1 = [2, 2, 2, 3, 0, 0]  # GGGTAA
+    has_reb1 = np.zeros(N, dtype=np.float64)
+    for i in range(N):
+        if rng.random() < 0.45:
+            pos = int(rng.integers(4, L - 10))
+            ints[i, pos:pos + 6] = reb1
+            has_reb1[i] = 1.0
+    gc_obs = np.mean((ints == 1) | (ints == 2), axis=1)
+    gc_z = (gc_obs - 0.5) / 0.17
+    y = 2.0 * gc_z - 1.2 * (gc_z ** 2) + 1.8 * has_reb1 - 1.5 * gc_z * has_reb1 + 0.35 * rng.standard_normal(N)
+
+    m_base = ag.fit_hierarchical_pwm(
+        ints[:700], y[:700], ints[700:950], y[700:950],
+        max_l1=6, max_l2_bipartite=0, max_l2_epistasis=0, max_l25_reextract=2, n_null=39, seed=2,
+    )
+    m_ms = ag.fit_hierarchical_pwm(
+        ints[:700], y[:700], ints[700:950], y[700:950],
+        multiscale_l0=True, propose_representations=True, anchored_3way=False,
+        max_l1=6, max_l2_bipartite=0, max_l2_epistasis=0, max_l25_reextract=2, n_null=39, seed=2,
+    )
+    r2_base = _r2(y[950:], ag.predict_hierarchical_pwm(m_base, ints[950:], use_fluid_gate=False))
+    r2_ms = _r2(y[950:], ag.predict_hierarchical_pwm(m_ms, ints[950:], use_fluid_gate=False))
+    assert m_ms["l0_active"] and m_ms["rep_prop_model"] is not None
+    assert r2_ms > r2_base + 0.15 and r2_ms > 0.85, f"Expected multiscale+RepProp ({r2_ms:.3f}) >> base ({r2_base:.3f})"
+
+    # 3. 3-motif DNA enhanceosome (weak individual effects + strong 3-way synergy!)
+    N3, L3 = 1400, 60
+    ints3 = rng.integers(0, 4, size=(N3, L3), dtype=np.int32)
+    m_a, m_b, m_c = [1, 0, 1, 2, 3, 2], [2, 2, 2, 3, 0, 0], [3, 0, 3, 0, 0, 0]  # CACGTG, GGGTAA, TATAAA
+    ha, hb, hc = np.zeros(N3), np.zeros(N3), np.zeros(N3)
+    for i in range(N3):
+        if rng.random() < 0.5:
+            ints3[i, 5:11] = m_a; ha[i] = 1.0
+        if rng.random() < 0.5:
+            ints3[i, 25:31] = m_b; hb[i] = 1.0
+        if rng.random() < 0.5:
+            ints3[i, 45:51] = m_c; hc[i] = 1.0
+    sa, sb, sc = 2.0 * ha - 1.0, 2.0 * hb - 1.0, 2.0 * hc - 1.0
+    y3 = 0.7 * sa - 0.7 * sb + 0.7 * sc + 2.4 * (sa * sb * sc) + 0.4 * rng.standard_normal(N3)
+    m_2nd = ag.fit_hierarchical_pwm(
+        ints3[:800], y3[:800], ints3[800:1100], y3[800:1100],
+        propose_representations=True, anchored_3way=False,
+        max_l1=6, max_l2_bipartite=0, max_l2_epistasis=0, max_l25_reextract=0, n_null=39, seed=3,
+    )
+    m_3rd = ag.fit_hierarchical_pwm(
+        ints3[:800], y3[:800], ints3[800:1100], y3[800:1100],
+        propose_representations=True, anchored_3way=True,
+        max_l1=6, max_l2_bipartite=0, max_l2_epistasis=0, max_l25_reextract=0, n_null=39, seed=3,
+    )
+    r2_2 = _r2(y3[1100:], ag.predict_hierarchical_pwm(m_2nd, ints3[1100:], use_fluid_gate=False))
+    r2_3 = _r2(y3[1100:], ag.predict_hierarchical_pwm(m_3rd, ints3[1100:], use_fluid_gate=False))
+    assert m_3rd["anchored_3way_model"] is not None
+    assert r2_3 > r2_2 + 0.35 and r2_3 > 0.75, f"Expected 3-way enhanceosome ({r2_3:.3f}) >> 2nd-order ({r2_2:.3f})"

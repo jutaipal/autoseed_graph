@@ -36,11 +36,15 @@ from scipy.optimize import minimize
 from scipy.special import logsumexp
 
 from .layer_cake import (
+    _kraft_round_tax,
+    _nll_bits_gaussian,
     _sigmoid,
     _solve_binary_logistic,
+    _solve_gaussian_ridge,
     cmi_screen_binary,
     cmi_screen_gaussian,
     crystal_fluid_mdl_gate,
+    layer_cake_fit_gaussian,
 )
 
 DNA_ALPHABET = "ACGT"
@@ -751,7 +755,7 @@ def _eval_val_loss(pred_va: np.ndarray, y_va: np.ndarray, task: str) -> float:
 
 def _screen_residual(pred_tr: np.ndarray, F_cand: np.ndarray, y_tr: np.ndarray,
                      task: str, round_idx: int, n_null: int, alpha: float, seed: int) -> Dict[str, object]:
-    round_tax = math.log2(float(round_idx * (round_idx + 1)))
+    round_tax = 0.0 if round_idx <= 0 else math.log2(float(round_idx * (round_idx + 1)))
     if task == "regression":
         return cmi_screen_gaussian(
             pred_tr, F_cand, y_tr, active_set=set(),
@@ -761,6 +765,130 @@ def _screen_residual(pred_tr: np.ndarray, F_cand: np.ndarray, y_tr: np.ndarray,
         pred_tr, F_cand, y_tr, active_set=set(),
         n_null=n_null, alpha=alpha, round_tax_bits=round_tax, seed=seed,
     )
+
+
+def _multiscale_level0_features(ints: np.ndarray, A: int, reverse_complement: bool) -> np.ndarray:
+    """Alphabet-general coarse symbolic composition (k=1, k=1 squared, k=2, canonical k=3,
+    and per-symbol homopolymer run lengths; plus A/T & C/G class runs when A == 4)."""
+    N, L = ints.shape
+    blocks: List[np.ndarray] = []
+    f1 = np.column_stack([np.mean(ints == b, axis=1) for b in range(A)])
+    blocks.append(f1)
+    blocks.append(f1 * f1)
+    if L >= 2:
+        c2 = ints[:, :-1] * A + ints[:, 1:]
+        blocks.append(np.column_stack([np.mean(c2 == d, axis=1) for d in range(A * A)]))
+    if L >= 3 and A <= 6:
+        canon3, rep3 = _build_canonical_table(3, A, reverse_complement and (A == 4))
+        blocks.append(count_canonical_kmers(ints, 3, A, canon3, len(rep3)).astype(np.float64) / float(max(1, L - 2)))
+    n_runs = A + (2 if A == 4 else 0)
+    runs = np.zeros((N, n_runs), dtype=np.float64)
+    for b in range(A):
+        eq = (ints == b)
+        cur = np.zeros(N, dtype=np.int32)
+        mx = np.zeros(N, dtype=np.int32)
+        for pos in range(L):
+            cur = np.where(eq[:, pos], cur + 1, 0)
+            mx = np.maximum(mx, cur)
+        runs[:, b] = mx
+    if A == 4:
+        for idx_p, (b1, b2) in enumerate([(0, 3), (1, 2)]):
+            eq = (ints == b1) | (ints == b2)
+            cur = np.zeros(N, dtype=np.int32)
+            mx = np.zeros(N, dtype=np.int32)
+            for pos in range(L):
+                cur = np.where(eq[:, pos], cur + 1, 0)
+                mx = np.maximum(mx, cur)
+            runs[:, A + idx_p] = mx
+    blocks.append(runs)
+    return np.hstack(blocks)
+
+
+def _fit_anchored_3way_residual(
+    S_tr: np.ndarray,
+    r_tr: np.ndarray,
+    S_va: Optional[np.ndarray],
+    r_va: Optional[np.ndarray],
+    max_anchors: int = 16,
+    max_triples: int = 3,
+    l2_reg: float = 0.02,
+    n_null: int = 59,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> Optional[Dict[str, object]]:
+    """Level-3 Motif-Anchored 3-Way Compositional Proposer strictly over <= max_anchors
+    already-discovered Level-0/1 representations (at most C(16, 3) = 560 triples), calibrated
+    by exact residual permutation + 3.0b branch tax and gated by Val MDL."""
+    N, P = S_tr.shape
+    K = min(P, int(max_anchors))
+    if K < 3 or N < 40:
+        return None
+    mu = np.mean(S_tr[:, :K], axis=0)
+    sd_raw = np.std(S_tr[:, :K], axis=0)
+    sd = np.where(sd_raw > 1e-8, sd_raw, 1.0)
+    Z_tr = (S_tr[:, :K] - mu) / sd
+    Z_va = ((S_va[:, :K] - mu) / sd) if (S_va is not None and r_va is not None) else None
+
+    triples_all: List[Tuple[int, int, int]] = []
+    cols_tr: List[np.ndarray] = []
+    cols_va: List[np.ndarray] = []
+    for i in range(K):
+        for j in range(i + 1, K):
+            zij_tr = Z_tr[:, i] * Z_tr[:, j]
+            zij_va = (Z_va[:, i] * Z_va[:, j]) if Z_va is not None else None
+            for l in range(j + 1, K):
+                triples_all.append((i, j, l))
+                cols_tr.append(zij_tr * Z_tr[:, l])
+                if zij_va is not None and Z_va is not None:
+                    cols_va.append(zij_va * Z_va[:, l])
+    T_tr = np.column_stack(cols_tr)
+    T_va = np.column_stack(cols_va) if cols_va else None
+
+    scr = cmi_screen_gaussian(
+        np.zeros(N, dtype=np.float64), T_tr, r_tr, set(),
+        n_null=max(int(n_null), 59), alpha=alpha, round_tax_bits=3.0,
+        threshold_mode="max", seed=seed,
+    )
+    net = scr["net_bits"]
+    cands = [int(i) for i in np.argsort(-net) if net[i] > 0.0][:max_triples]
+    if not cands:
+        return None
+
+    if T_va is not None and r_va is not None:
+        best_va = _nll_bits_gaussian(np.zeros(len(r_va), dtype=np.float64), r_va)
+        kept: List[int] = []
+        w_t = np.zeros(0, dtype=np.float64)
+        b_t = 0.0
+        for idx in cands:
+            trial = kept + [idx]
+            wt, bt = _solve_gaussian_ridge(T_tr, r_tr, trial, l2_reg=l2_reg)
+            vb = _nll_bits_gaussian(T_va[:, trial] @ wt + bt, r_va)
+            req = 3.0 if not kept else 1.5
+            if vb < best_va - req:
+                kept, w_t, b_t, best_va = trial, wt, bt, vb
+        if not kept:
+            return None
+    else:
+        kept = cands
+        w_t, b_t = _solve_gaussian_ridge(T_tr, r_tr, kept, l2_reg=l2_reg)
+
+    return dict(
+        k_anchors=K,
+        mu=mu,
+        sd=sd,
+        triples=[triples_all[i] for i in kept],
+        weights=w_t,
+        bias=float(b_t),
+    )
+
+
+def _predict_anchored_3way(m3: Optional[Dict[str, object]], S_new: np.ndarray) -> np.ndarray:
+    if m3 is None or not m3.get("triples"):
+        return np.zeros(S_new.shape[0], dtype=np.float64)
+    K = int(m3["k_anchors"])
+    Zn = (S_new[:, :K] - m3["mu"]) / m3["sd"]
+    cols = [Zn[:, a] * Zn[:, b] * Zn[:, c] for a, b, c in m3["triples"]]
+    return np.column_stack(cols) @ m3["weights"] + float(m3["bias"])
 
 
 def fit_hierarchical_pwm(
@@ -788,6 +916,9 @@ def fit_hierarchical_pwm(
     reextract: bool = True,
     include_fluid: bool = False,
     hypersphere_compress_pwms: bool = True,
+    multiscale_l0: bool = False,
+    propose_representations: bool = False,
+    anchored_3way: bool = False,
     l2_reg: float = 2e-2,
     n_null: int = 39,
     alpha: float = 0.05,
@@ -849,21 +980,56 @@ def fit_hierarchical_pwm(
     def _residual_vec(pred_cur: np.ndarray) -> np.ndarray:
         return (y_tr - pred_cur) if task == "regression" else (y_tr - _sigmoid(pred_cur))
 
-    # --- LEVEL 1: Monomer Shards -> Continuous Monomer PWMs (or exact k-mers if mode="kmer") ---
-    scr1 = _screen_residual(pred0_tr, K_tr, y_tr, task, round_idx=1, n_null=n_null, alpha=alpha, seed=seed + 11)
-    l1_cids = huddinge_local_maxima_1d(
-        scr1["net_bits"], k, A, canon_k, rep_k, min_score=0.0, allow_shifts=True,
-    )[:max_l1]
-
-    r0 = _residual_vec(pred0_tr)
-    l1_pwms: List[np.ndarray] = []
-    l1_counts: List[Dict[str, object]] = []
-    l1_maps_tr: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
-    l1_maps_va: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
     X_tr_blocks: List[np.ndarray] = []
     X_va_blocks: List[np.ndarray] = []
     block_slices: Dict[str, Tuple[int, int]] = {}
     col_cursor = 0
+
+    # --- Optional LEVEL 0: Multi-Scale Coarse Symbolic Composition (k=1,2,3 + homopolymer runs) ---
+    # Gated by exact permutation CMI so pure-null data skips Level 0 cleanly (0 false positives!).
+    # Uses strict 5-fold OOF predictions on train so Level-1 PWMs & Level-2b RepProp see zero leakage.
+    l0_active = False
+    l0_head = None
+    L0_tr = L0_va = None
+    p0_oof_tr = p0_va_l0 = None
+    base_l1_tr = pred0_tr
+    if multiscale_l0:
+        L0_tr_cand = _multiscale_level0_features(ints_tr, A, reverse_complement)
+        scr0 = _screen_residual(pred0_tr, L0_tr_cand, y_tr, task, round_idx=0, n_null=n_null, alpha=alpha, seed=seed + 5)
+        if len(scr0["net_bits"]) > 0 and float(np.max(scr0["net_bits"])) > 0.0:
+            l0_active = True
+            L0_tr = L0_tr_cand
+            L0_va = _multiscale_level0_features(ints_va, A, reverse_complement) if has_val else None
+            l0_head = _fit_joint_head(L0_tr, y_tr, task, l2_reg=l2_reg)
+            p0_va_l0 = _predict_head(L0_va, l0_head) if has_val else None
+            # Strict 5-fold OOF Level-0 score on training set (zero in-sample shrinkage distortion)
+            N_tr_len = len(y_tr)
+            p0_oof_tr = np.zeros(N_tr_len, dtype=np.float64)
+            n_folds = 5 if N_tr_len >= 25 else 2
+            fold_idx = np.arange(N_tr_len) % n_folds
+            for fi in range(n_folds):
+                vm = (fold_idx == fi)
+                hd_f = _fit_joint_head(L0_tr[~vm], y_tr[~vm], task, l2_reg=l2_reg)
+                p0_oof_tr[vm] = _predict_head(L0_tr[vm], hd_f)
+            X_tr_blocks.append(L0_tr)
+            if has_val and L0_va is not None:
+                X_va_blocks.append(L0_va)
+            block_slices["level0_multiscale"] = (col_cursor, col_cursor + L0_tr.shape[1])
+            col_cursor += L0_tr.shape[1]
+            if subtract:
+                base_l1_tr = p0_oof_tr
+
+    # --- LEVEL 1: Monomer Shards -> Continuous Monomer PWMs (or exact k-mers if mode="kmer") ---
+    scr1 = _screen_residual(base_l1_tr, K_tr, y_tr, task, round_idx=1, n_null=n_null, alpha=alpha, seed=seed + 11)
+    l1_cids = huddinge_local_maxima_1d(
+        scr1["net_bits"], k, A, canon_k, rep_k, min_score=0.0, allow_shifts=True,
+    )[:max_l1]
+
+    r0 = _residual_vec(base_l1_tr)
+    l1_pwms: List[np.ndarray] = []
+    l1_counts: List[Dict[str, object]] = []
+    l1_maps_tr: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+    l1_maps_va: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
     collect_counts = bool(hypersphere_compress_pwms and mode == "pwm" and has_val)
 
     if l1_cids:
@@ -901,9 +1067,14 @@ def fit_hierarchical_pwm(
         block_slices["level1"] = (col_cursor, col_cursor + B1_tr.shape[1])
         col_cursor += B1_tr.shape[1]
 
-        head_l1 = _fit_joint_head(B1_tr, y_tr, task, l2_reg=l2_reg)
-        pred_l1_tr = _predict_head(B1_tr, head_l1)
-        pred_l1_va = _predict_head(B1_va, head_l1) if has_val else None
+        X01_tr_fit = np.hstack(X_tr_blocks)
+        head_l1 = _fit_joint_head(X01_tr_fit, y_tr, task, l2_reg=l2_reg)
+        pred_l1_tr = _predict_head(X01_tr_fit, head_l1)
+        pred_l1_va = _predict_head(np.hstack(X_va_blocks), head_l1) if has_val else None
+    elif l0_active:
+        head_l1 = l0_head
+        pred_l1_tr = p0_oof_tr
+        pred_l1_va = p0_va_l0
     else:
         head_l1 = (np.zeros(0), float(pred0_tr[0]), np.zeros(0), np.ones(0))
         pred_l1_tr, pred_l1_va = pred0_tr, pred0_va
@@ -1071,6 +1242,8 @@ def fit_hierarchical_pwm(
             va_blks_c = list(X_va_blocks)
             b_idx = 0
             c_maps_tr, c_maps_va = [], []
+            if "level0_multiscale" in block_slices:
+                b_idx += 1
             if "level1" in block_slices:
                 f1_tr_c, f1_va_c = [], []
                 for p in cand_l1:
@@ -1107,6 +1280,36 @@ def fit_hierarchical_pwm(
 
         if best_pack is not None:
             best_bg, best_z, l1_pwms, l25_pwms, final_head, pred_crys_va = best_pack
+            # Re-score updated blocks so X_full_tr / X_full_va stay consistent for RepProp!
+            b_idx = 0
+            c_maps_tr, c_maps_va = [], []
+            if "level0_multiscale" in block_slices:
+                b_idx += 1
+            if "level1" in block_slices:
+                f1_tr_c, f1_va_c = [], []
+                for p in l1_pwms:
+                    ft_tr, mp_tr = score_monomer_pwm(oh_tr, p, reverse_complement=reverse_complement, return_maps=True)
+                    ft_va, mp_va = score_monomer_pwm(oh_va, p, reverse_complement=reverse_complement, return_maps=True)
+                    f1_tr_c.append(ft_tr); c_maps_tr.append(mp_tr)
+                    f1_va_c.append(ft_va); c_maps_va.append(mp_va)
+                X_tr_blocks[b_idx] = np.hstack(f1_tr_c)
+                X_va_blocks[b_idx] = np.hstack(f1_va_c)
+                b_idx += 1
+            if "level2_bipartite" in block_slices:
+                b_idx += 1
+            if "level2_epistasis" in block_slices:
+                E_tr_c, epi_all_c = score_oriented_epistasis_bank(c_maps_tr, gap_shells, reverse_complement=reverse_complement)
+                E_va_c, _ = score_oriented_epistasis_bank(c_maps_va, gap_shells, reverse_complement=reverse_complement)
+                sp2c = {sp: i for i, sp in enumerate(epi_all_c)}
+                ecols = [sp2c[sp] for sp in l2_epi_specs]
+                X_tr_blocks[b_idx] = E_tr_c[:, ecols]
+                X_va_blocks[b_idx] = E_va_c[:, ecols]
+                b_idx += 1
+            if "level25_reextract" in block_slices and l25_pwms:
+                X_tr_blocks[b_idx] = np.hstack([score_monomer_pwm(oh_tr, p, reverse_complement=reverse_complement) for p in l25_pwms])
+                X_va_blocks[b_idx] = np.hstack([score_monomer_pwm(oh_va, p, reverse_complement=reverse_complement) for p in l25_pwms])
+            X_full_tr = np.hstack(X_tr_blocks)
+            X_full_va = np.hstack(X_va_blocks)
             n_after = sum(int(np.sum(np.abs(p) > 1e-6)) for p in (l1_pwms + l25_pwms))
             cols_zeroed = sum(int(np.sum(np.max(np.abs(p), axis=1) <= 1e-6)) for p in (l1_pwms + l25_pwms))
             hypersphere_compression = dict(
@@ -1130,6 +1333,70 @@ def fit_hierarchical_pwm(
                 entries_after=int(n_before), entries_total=int(n_total), pct_zeroed=0.0,
                 val_loss_before=round(base_va_loss, 5), val_loss_after=round(base_va_loss, 5),
             )
+
+    # --- Optional LEVEL 2b (Spectral Representation Proposal) & LEVEL 3 (Anchored 3-Way) ---
+    # Builds a compact semantic anchor matrix S from [OOF Level-0 score, base/run anchors,
+    # Level-1 & Level-2.5 PWM Boltzmann LSE scores] and discovers nonlinear saturation,
+    # chromatin-gated TF regulation, TF-TF epistasis, and motif-anchored 3-way modules.
+    rep_prop_model = None
+    anchored_3way_model = None
+    pred_crys_tr = _predict_head(X_full_tr, final_head) if X_full_tr.shape[1] > 0 else pred0_tr
+    if (propose_representations or anchored_3way) and task == "regression" and X_full_tr.shape[1] > 0:
+        anchor_tr_cols: List[np.ndarray] = []
+        anchor_va_cols: List[np.ndarray] = []
+        if l0_active and p0_oof_tr is not None and L0_tr is not None:
+            anchor_tr_cols.append(p0_oof_tr.reshape(-1, 1))
+            if has_val and p0_va_l0 is not None:
+                anchor_va_cols.append(p0_va_l0.reshape(-1, 1))
+            # Key coarse composition anchors: first 2 base freqs + last 2 run lengths
+            c_idx = [0, 1, L0_tr.shape[1] - 2, L0_tr.shape[1] - 1]
+            c_idx = [i for i in dict.fromkeys(c_idx) if 0 <= i < L0_tr.shape[1]]
+            anchor_tr_cols.append(L0_tr[:, c_idx])
+            if has_val and L0_va is not None:
+                anchor_va_cols.append(L0_va[:, c_idx])
+        if "level1" in block_slices:
+            s1, e1 = block_slices["level1"]
+            step1 = 2 if mode == "pwm" else 1
+            anchor_tr_cols.append(X_full_tr[:, s1:e1:step1])
+            if has_val and X_full_va is not None:
+                anchor_va_cols.append(X_full_va[:, s1:e1:step1])
+        if "level25_reextract" in block_slices:
+            s25, e25 = block_slices["level25_reextract"]
+            step25 = 2 if mode == "pwm" else 1
+            anchor_tr_cols.append(X_full_tr[:, s25:e25:step25])
+            if has_val and X_full_va is not None:
+                anchor_va_cols.append(X_full_va[:, s25:e25:step25])
+
+        if anchor_tr_cols:
+            S_tr = np.hstack(anchor_tr_cols)
+            S_va = np.hstack(anchor_va_cols) if (has_val and anchor_va_cols) else None
+            if S_tr.shape[1] >= 2:
+                if propose_representations:
+                    r_tr_rp = y_tr - pred_crys_tr
+                    r_va_rp = (y_va - pred_crys_va) if (has_val and pred_crys_va is not None) else None
+                    m_rp = layer_cake_fit_gaussian(
+                        S_tr, r_tr_rp, S_va, r_va_rp,
+                        max_layers=8, per_layer_k=6, l2_reg=l2_reg,
+                        backtrack=True, propose_representations=True,
+                        n_null=n_null, alpha=alpha, seed=seed + 701,
+                    )
+                    if m_rp["active_ids"] or m_rp.get("proposed_features"):
+                        rep_prop_model = m_rp
+                        pred_crys_tr = pred_crys_tr + m_rp["predict"](S_tr)
+                        if has_val and pred_crys_va is not None and S_va is not None:
+                            pred_crys_va = pred_crys_va + m_rp["predict"](S_va)
+                if anchored_3way and S_tr.shape[1] >= 3:
+                    r_tr_3 = y_tr - pred_crys_tr
+                    r_va_3 = (y_va - pred_crys_va) if (has_val and pred_crys_va is not None) else None
+                    m3 = _fit_anchored_3way_residual(
+                        S_tr, r_tr_3, S_va, r_va_3, max_anchors=16, max_triples=3,
+                        l2_reg=l2_reg, n_null=max(n_null, 59), alpha=alpha, seed=seed + 809,
+                    )
+                    if m3 is not None:
+                        anchored_3way_model = m3
+                        pred_crys_tr = pred_crys_tr + _predict_anchored_3way(m3, S_tr)
+                        if has_val and pred_crys_va is not None and S_va is not None:
+                            pred_crys_va = pred_crys_va + _predict_anchored_3way(m3, S_va)
 
     # Optional 1-Bit Crystal + Fluid Val-MDL Gate (dense k-mer shrinkage Fluid!)
     fluid_head = None
@@ -1157,6 +1424,8 @@ def fit_hierarchical_pwm(
         rep_k=rep_k,
         canon_pair=canon_pair,
         rep_pair=rep_pair,
+        l0_active=l0_active,
+        l0_head=l0_head,
         l1_cids=l1_cids,
         l1_pwms=l1_pwms,
         l2_bipartite=l2_bipartite,
@@ -1166,6 +1435,8 @@ def fit_hierarchical_pwm(
         block_slices=block_slices,
         n_crystal_features=int(X_full_tr.shape[1]),
         head=final_head,
+        rep_prop_model=rep_prop_model,
+        anchored_3way_model=anchored_3way_model,
         fluid_head=fluid_head,
         fluid_gate=fluid_gate,
         hypersphere_compression=hypersphere_compression,
@@ -1187,6 +1458,9 @@ def transform_hierarchical_pwm(model: Dict[str, object], seqs: Sequence) -> Tupl
 
     blocks: List[np.ndarray] = []
     l1_maps: List[Tuple[np.ndarray, Optional[np.ndarray]]] = []
+
+    if model.get("l0_active"):
+        blocks.append(_multiscale_level0_features(ints, A, rc))
 
     if model["l1_cids"]:
         if mode == "pwm":
@@ -1230,10 +1504,39 @@ def transform_hierarchical_pwm(model: Dict[str, object], seqs: Sequence) -> Tupl
     return X_crys, K_mat
 
 
+def _build_anchor_matrix(model: Dict[str, object], X_crys: np.ndarray) -> Optional[np.ndarray]:
+    bs = model.get("block_slices", {})
+    mode = str(model["mode"])
+    cols: List[np.ndarray] = []
+    if model.get("l0_active") and model.get("l0_head") is not None and "level0_multiscale" in bs:
+        s0, e0 = bs["level0_multiscale"]
+        L0 = X_crys[:, s0:e0]
+        p0 = _predict_head(L0, model["l0_head"])
+        cols.append(p0.reshape(-1, 1))
+        c_idx = [i for i in dict.fromkeys([0, 1, L0.shape[1] - 2, L0.shape[1] - 1]) if 0 <= i < L0.shape[1]]
+        cols.append(L0[:, c_idx])
+    if "level1" in bs:
+        s1, e1 = bs["level1"]
+        cols.append(X_crys[:, s1:e1:(2 if mode == "pwm" else 1)])
+    if "level25_reextract" in bs:
+        s25, e25 = bs["level25_reextract"]
+        cols.append(X_crys[:, s25:e25:(2 if mode == "pwm" else 1)])
+    return np.hstack(cols) if cols else None
+
+
 def predict_hierarchical_pwm(model: Dict[str, object], seqs: Sequence, use_fluid_gate: bool = True) -> np.ndarray:
     """Predict continuous target (regression) or log-odds (binary) on new sequences."""
     X_crys, K_mat = transform_hierarchical_pwm(model, seqs)
     pred_c = _predict_head(X_crys, model["head"])
+    m_rp = model.get("rep_prop_model")
+    m3 = model.get("anchored_3way_model")
+    if m_rp is not None or m3 is not None:
+        S_new = _build_anchor_matrix(model, X_crys)
+        if S_new is not None:
+            if m_rp is not None:
+                pred_c = pred_c + m_rp["predict"](S_new)
+            if m3 is not None:
+                pred_c = pred_c + _predict_anchored_3way(m3, S_new)
     fg = model.get("fluid_gate")
     if use_fluid_gate and fg is not None and fg.get("use_fluid") and model.get("fluid_head") is not None:
         a = float(fg["alpha"])
