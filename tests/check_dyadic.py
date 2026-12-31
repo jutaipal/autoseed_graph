@@ -134,4 +134,37 @@ res_null = ag.screen_dyadic_motifs(null_graphs, k=2, n_null=39, alpha=0.05, min_
 assert len(res_null["selected_non_homotypic"]) <= 1, (
     f"unexpected false positives on exact fiber-scrambled null: {res_null['selected_non_homotypic']}"
 )
+
+# 6. Unified 4-stage Graph -> Layer-Cake bridge (`fit_graph_layer_cake` / `predict_graph_layer_cake`)
+# Plant a binary class driven by the gapped motif (0 --shell2--> 1) in 1D dyadic graphs
+N_g, K_g, V_g = 120, 14, 4
+coords_g = np.arange(K_g, dtype=float)
+G_all, gam_all, W_all, y_all = [], [], [], np.zeros(N_g, dtype=float)
+for idx in range(N_g):
+    labs = rng.integers(0, V_g, size=K_g).tolist()
+    if idx % 2 == 0:
+        for p0 in (1, 5, 9):
+            labs[p0] = 0
+            labs[p0 + 2] = 1
+        y_all[idx] = 1.0
+    G = ag.dyadic_shell_graph(coords_g, labs, shells=(1, 2, 4), r0=1.0, k_per_shell=1,
+                              directed_time=True, band=0.2)
+    gam = np.full((K_g, V_g), 0.05 / (V_g - 1), dtype=float)
+    for u, c in enumerate(labs):
+        gam[u, c] = 0.95
+    W_e = np.zeros((K_g, K_g, 3), dtype=float)
+    for u, v, d in G.edges(data=True):
+        W_e[u, v, d["shell"] - 1] = 1.0
+    G_all.append(G); gam_all.append(gam); W_all.append(W_e)
+
+for mode_use in ("pwm", "kmer"):
+    gm = ag.fit_graph_layer_cake(
+        G_all[:80], gam_all[:80], W_all[:80], y_all[:80],
+        gammas_va=gam_all[80:100], W_edges_va=W_all[80:100], y_va=y_all[80:100],
+        ks=(2,), task="binary", mode=mode_use, include_monomers=False,
+        n_null_graph=19, min_count=6, seed=11, layer_cake_kwargs={"n_null": 19},
+    )
+    lg_te = ag.predict_graph_layer_cake(gm, gam_all[100:], W_all[100:])
+    acc_te = float(np.mean((lg_te > 0.0) == (y_all[100:] > 0.5)))
+    assert acc_te >= 0.85, f"fit_graph_layer_cake(mode={mode_use}) acc too low: {acc_te:.2f}"
 print("check_dyadic: ALL OK")

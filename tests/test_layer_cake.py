@@ -1136,6 +1136,29 @@ def test_soft_floor_predict_callable_and_confounder_ids_parity():
     assert callable(fb_null["predict_logits"]) and fb_null["predict_logits"](F, include_confounders=False).shape == (N,)
 
 
+def test_soft_floor_confounder_cols_does_not_leak_pure_noise():
+    """When y depends ONLY on protected confounder_cols=[0] and all other features are pure
+    noise, soft_floor=True must condition on confounder_cols first and return discovered_ids==[]
+    (rather than letting the confounder trip the omnibus gate and leak noise features)."""
+    rng = np.random.default_rng(1234)
+    N, M = 140, 12
+    F = rng.standard_normal((N, M))
+    y_g = 2.5 * F[:, 0] + 0.3 * rng.standard_normal(N)
+    y_b = (2.5 * F[:, 0] + 0.4 * rng.standard_normal(N) > 0.0).astype(np.float64)
+
+    rg = ag.layer_cake_fit_gaussian(F, y_g, confounder_cols=[0], soft_floor=True, n_null=39, seed=12)
+    rb = ag.layer_cake_fit_binary(F, y_b, confounder_cols=[0], soft_floor=True, n_null=39, seed=12)
+
+    assert rg["confounder_ids"] == [0] and rg["discovered_ids"] == [], f"Gaussian leaked noise: {rg['discovered_ids']}"
+    assert rb["confounder_ids"] == [0] and rb["discovered_ids"] == [], f"Binary leaked noise: {rb['discovered_ids']}"
+    assert rg["stop_reason"] == "soft_floor_null_floor"
+    assert rb["stop_reason"] == "soft_floor_null_floor"
+    # Confounder weight itself is retained cleanly (predict with vs without confounder differs)
+    assert np.max(np.abs(rg["predict"](F, True) - rg["predict"](F, False))) > 1.0
+    assert np.max(np.abs(rb["predict_logits"](F, True) - rb["predict_logits"](F, False))) > 1.0
+
+
+
 
 
 

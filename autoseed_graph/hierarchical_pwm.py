@@ -32,11 +32,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from scipy.optimize import minimize
-from scipy.special import logsumexp
 
 from .layer_cake import (
-    _kraft_round_tax,
     _nll_bits_gaussian,
     _sigmoid,
     _solve_binary_logistic,

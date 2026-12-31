@@ -342,3 +342,141 @@ def screen_dyadic_motifs(graphs, k, n_null=39, alpha=0.05, min_count=4,
     res["n_homotypic_filtered"] = len(res["selected"]) - len(sel_het)
     res["null_mode"] = "permute_fibers" if has_frames else "permuted_labels"
     return res
+
+
+def _graph_motif_feature_matrix(gammas, W_list, keys_by_k, mode="pwm", include_monomers=True):
+    """Build per-graph feature matrix combining optional monomer posteriors and k=2,3 Graph-PWM scores."""
+    N = len(gammas)
+    blocks = []
+    if include_monomers and N > 0:
+        g_arr = [np.asarray(g, dtype=np.float64) for g in gammas]
+        m_mean = np.vstack([g.mean(axis=0) for g in g_arr])
+        m_max = np.vstack([g.max(axis=0) for g in g_arr])
+        blocks.append(np.hstack([m_mean, m_max]))
+    for k, keys in keys_by_k:
+        if not keys:
+            continue
+        rows = [
+            soft_graph_pwm_scores(g, W, keys, k=k, normalize=False, mode=mode)
+            for g, W in zip(gammas, W_list)
+        ]
+        blocks.append(np.sqrt(np.maximum(np.vstack(rows), 0.0) + 1e-8))
+    if not blocks:
+        return np.zeros((N, 0), dtype=np.float64)
+    return np.hstack(blocks)
+
+
+def fit_graph_layer_cake(
+    graphs_tr,
+    gammas_tr,
+    W_edges_tr,
+    y_tr,
+    *,
+    gammas_va=None,
+    W_edges_va=None,
+    y_va=None,
+    ks=(2, 3),
+    task="binary",
+    mode="pwm",
+    include_monomers=True,
+    max_motifs_per_k=48,
+    n_null_graph=39,
+    min_count=4,
+    alpha=0.05,
+    seed=0,
+    layer_cake_kwargs=None,
+):
+    """Unified 4-stage Graph Autoseed + Layer-Cake bridge (`dyadic` -> `layer_cake`).
+
+    Connects unsupervised graph/dyadic motif deconvolution (Stages 1-2: ``screen_dyadic_motifs``)
+    and soft Graph-PWM scoring (Stage 3: ``soft_graph_pwm_scores``, ``mode='pwm'`` default with
+    ``mode='kmer'``/``'exact'`` revert option) directly into supervised CMI Layer-Cake peeling,
+    Joint Back-Solve, and hypersphere compression (Stage 4: ``layer_cake_fit_*``).
+    """
+    from .layer_cake import (
+        layer_cake_fit_binary,
+        layer_cake_fit_gaussian,
+        layer_cake_fit_multiclass,
+    )
+
+    if task not in ("binary", "gaussian", "multiclass"):
+        raise ValueError(f"task must be 'binary', 'gaussian', or 'multiclass', got {task!r}")
+    if mode not in ("pwm", "kmer", "exact"):
+        raise ValueError(f"mode must be 'pwm', 'kmer', or 'exact', got {mode!r}")
+
+    keys_by_k = []
+    discovery = {}
+    for k in ks:
+        if k not in (2, 3):
+            raise ValueError(f"fit_graph_layer_cake supports k in (2, 3), got {k}")
+        res_k = screen_dyadic_motifs(
+            graphs_tr, k=k, n_null=n_null_graph, alpha=alpha, min_count=min_count, seed=seed,
+        )
+        het_sig = [r["key"] for r in res_k["selected_non_homotypic"]]
+        extra_peaks = [
+            r["key"] for r in sorted(res_k["peaks"], key=lambda z: -z["excess"])
+            if r["excess"] > 0 and r["key"] not in set(het_sig)
+        ]
+        # Filter local homotypic repeats consistently with screen_dyadic_motifs
+        has_frames = res_k["null_mode"] == "permute_fibers"
+        ab = int(graphs_tr[0].graph.get("_angle_bins", 3)) if (has_frames and graphs_tr) else 1
+        loc = tuple(range(1, ab + 1)) if has_frames else (1,)
+        extra_peaks = filter_homotypic(extra_peaks, local_edge_labels=loc)
+        pool = list(dict.fromkeys(het_sig + extra_peaks))[:int(max_motifs_per_k)]
+        keys_by_k.append((k, pool))
+        discovery[f"k={k}"] = dict(
+            null_mode=res_k["null_mode"],
+            n_raw_sig=len(res_k["selected"]),
+            n_het_sig=len(het_sig),
+            pool_size=len(pool),
+        )
+
+    F_tr_raw = _graph_motif_feature_matrix(
+        gammas_tr, W_edges_tr, keys_by_k, mode=mode, include_monomers=include_monomers,
+    )
+    mu = np.mean(F_tr_raw, axis=0) if F_tr_raw.shape[1] > 0 else np.zeros(0, dtype=np.float64)
+    sd = np.std(F_tr_raw, axis=0) if F_tr_raw.shape[1] > 0 else np.ones(0, dtype=np.float64)
+    sd = np.where(sd > 1e-8, sd, 1.0)
+    F_tr = (F_tr_raw - mu) / sd if F_tr_raw.shape[1] > 0 else F_tr_raw
+
+    F_va = None
+    if gammas_va is not None and W_edges_va is not None and y_va is not None:
+        F_va_raw = _graph_motif_feature_matrix(
+            gammas_va, W_edges_va, keys_by_k, mode=mode, include_monomers=include_monomers,
+        )
+        F_va = (F_va_raw - mu) / sd if F_va_raw.shape[1] > 0 else F_va_raw
+
+    lc_kw = dict(seed=seed, alpha=alpha)
+    if layer_cake_kwargs:
+        lc_kw.update(layer_cake_kwargs)
+
+    if task == "binary":
+        fit_res = layer_cake_fit_binary(F_tr, y_tr, F_va=F_va, y_va=y_va, **lc_kw)
+    elif task == "gaussian":
+        fit_res = layer_cake_fit_gaussian(F_tr, y_tr, F_va=F_va, y_va=y_va, **lc_kw)
+    else:
+        fit_res = layer_cake_fit_multiclass(F_tr, y_tr, F_va=F_va, y_va=y_va, **lc_kw)
+
+    return dict(
+        task=task,
+        mode=mode,
+        include_monomers=bool(include_monomers),
+        keys_by_k=keys_by_k,
+        discovery=discovery,
+        feat_mean=mu,
+        feat_std=sd,
+        layer_cake=fit_res,
+    )
+
+
+def predict_graph_layer_cake(model, gammas, W_edges, include_confounders=True):
+    """Predict continuous target (gaussian) or log-odds (binary/multiclass) for new graphs."""
+    F_raw = _graph_motif_feature_matrix(
+        gammas, W_edges, model["keys_by_k"],
+        mode=model["mode"], include_monomers=model["include_monomers"],
+    )
+    F = (F_raw - model["feat_mean"]) / model["feat_std"] if F_raw.shape[1] > 0 else F_raw
+    lc = model["layer_cake"]
+    if model["task"] == "gaussian":
+        return lc["predict"](F, include_confounders=include_confounders)
+    return lc["predict_logits"](F, include_confounders=include_confounders)

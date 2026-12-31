@@ -724,54 +724,71 @@ def _fit_soft_floor_binary(
             if 0 <= ci < M and ci not in conf_ids:
                 conf_ids.append(ci)
     conf_set = set(conf_ids)
+    n_conf = len(conf_ids)
     p0 = float(np.clip(np.mean(y_tr), 1e-6, 1.0 - 1e-6))
     b0 = math.log(p0 / (1.0 - p0))
+    if n_conf > 0:
+        w_base, b_base = _solve_binary_logistic(
+            F_tr, y_tr, conf_ids, l2_reg=1e-4, unpenalized_prefix=n_conf,
+        )
+        base_lg_tr = F_tr[:, conf_ids] @ w_base + b_base
+        base_p_tr = _sigmoid(base_lg_tr)
+    else:
+        w_base = np.zeros(0, dtype=np.float64)
+        b_base = float(b0)
+        base_lg_tr = np.full(N_tr, b0, dtype=np.float64)
+        base_p_tr = np.full(N_tr, p0, dtype=np.float64)
+
     scr = cmi_screen_binary(
-        np.full(N_tr, b0, dtype=np.float64), F_tr, y_tr, set(), rule_bits=rule_bits,
+        base_lg_tr, F_tr, y_tr, conf_set, rule_bits=rule_bits,
         n_null=n_null, alpha=alpha, round_tax_bits=0.0,
         threshold_mode=threshold_mode, null_mode=null_mode, seed=seed + 97,
     )
     cmi = scr["cmi_bits"]
     thr = scr["threshold_bits"]
     temp = max(float(soft_floor_temp), 0.25)
-    # Cap logistic candidate pool at top 256 by CMI for speed when M >> N
-    top_ids = np.argsort(-cmi)[:min(M, 256)]
+
+    def _conf_only_return(reason: str) -> Dict[str, object]:
+        return dict(
+            active_ids=list(conf_ids), weights=w_base.copy(), bias=float(b_base),
+            confounder_ids=list(conf_ids), discovered_ids=[],
+            predict_logits=_make_linear_predictor(list(conf_ids), w_base.copy(), float(b_base), conf_set),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason=reason,
+            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
+        )
+
+    non_conf_ids = np.array([i for i in range(M) if i not in conf_set], dtype=np.int64)
+    if len(non_conf_ids) == 0:
+        return _conf_only_return("soft_floor_below_min_prob")
+
+    # Cap non-confounder logistic candidate pool at top 256 by CMI for speed when M >> N
+    top_ids = non_conf_ids[np.argsort(-cmi[non_conf_ids])[:min(len(non_conf_ids), 256)]]
     if float(soft_floor_min_prob) > 0.0:
         pi_check = _sigmoid((cmi[top_ids] - 0.35 * thr[top_ids]) / temp)
         top_ids = top_ids[pi_check >= float(soft_floor_min_prob)]
-    cand_ids = [int(i) for i in top_ids]
-    if not cand_ids:
-        w_empty = np.zeros(0, dtype=np.float64)
-        return dict(
-            active_ids=[], weights=w_empty, bias=float(b0),
-            confounder_ids=conf_ids, discovered_ids=[],
-            predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
-            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
-            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-        )
+    disc_cand_ids = [int(i) for i in top_ids]
+    if not disc_cand_ids:
+        return _conf_only_return("soft_floor_below_min_prob")
 
-    # Exact leakage-free conformal + omnibus permutation null gate:
-    # Prevents soft_floor from fitting 256 noise features on pure noise in BOTH holdout AND LOO!
-    single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
-    omnibus_rejected = (
-        True if single_rejected
-        else _omnibus_top_k_rejected(
-            F_tr, y_tr - p0, cmi, is_binary=True, p0=p0, k_top=8,
+    # Exact leakage-free conformal + omnibus permutation null gate on non-confounder features:
+    # Prevents soft_floor from fitting 256 noise features on pure noise or pure confounder data!
+    single_rejected = bool(np.max(scr["net_bits"][non_conf_ids]) > 0.0)
+    if single_rejected:
+        omnibus_rejected = True
+    else:
+        F_nc = F_tr[:, non_conf_ids]
+        cmi_nc = cmi[non_conf_ids]
+        omnibus_rejected = _omnibus_top_k_rejected(
+            F_nc, y_tr - base_p_tr, cmi_nc, is_binary=(n_conf == 0), p0=p0, k_top=8,
             n_null=max(n_null, 59), alpha=alpha, seed=seed + 193,
         )
-    )
     if not single_rejected and not omnibus_rejected:
-        w_empty = np.zeros(0, dtype=np.float64)
-        return dict(
-            active_ids=[], weights=w_empty, bias=float(b0),
-            confounder_ids=conf_ids, discovered_ids=[],
-            predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
-            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-        )
+        return _conf_only_return("soft_floor_null_floor")
 
+    cand_ids = list(conf_ids) + disc_cand_ids
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
-        null_bits = _nll_bits_binary(np.full(len(y_va), b0, dtype=np.float64), y_va)
+        base_lg_va = (F_va[:, conf_ids] @ w_base + b_base) if n_conf > 0 else np.full(len(y_va), b0, dtype=np.float64)
+        null_bits = _nll_bits_binary(base_lg_va, y_va)
     else:
         null_bits = math.inf
 
@@ -792,17 +809,19 @@ def _fit_soft_floor_binary(
     for gamma in gamma_grid:
         pi_sub = _sigmoid((cmi_sub - gamma * thr_sub) / temp)
         scale_sub = np.sqrt(np.maximum(pi_sub, 1e-4))
+        if n_conf > 0:
+            scale_sub[:n_conf] = 1.0  # never shrink protected confounders
         X_eb = Xs * scale_sub[None, :]
         for l2_c in l2_grid:
-            w_eb, b_eb = _solve_binary_logistic(X_eb, y_tr, all_idx, l2_reg=l2_c)
+            w_eb, b_eb = _solve_binary_logistic(X_eb, y_tr, all_idx, l2_reg=l2_c, unpenalized_prefix=n_conf)
             if val_mode_used == "holdout" and F_va is not None and y_va is not None:
                 w_raw = w_eb * (scale_sub / sd)
                 b_raw = b_eb - float(np.dot(mu, w_raw))
                 vb = _nll_bits_binary(F_va[:, cand_ids] @ w_raw + b_raw, y_va)
             elif val_mode_used == "loo":
-                vb = _loo_bits_binary_logistic(X_eb, y_tr, all_idx, w_eb, b_eb, l2_c)
+                vb = _loo_bits_binary_logistic(X_eb, y_tr, all_idx, w_eb, b_eb, l2_c, unpenalized_prefix=n_conf)
             elif val_mode_used == "kfold":
-                vb = _kfold_bits_binary_logistic(X_eb, y_tr, all_idx, l2_c, seed=seed)
+                vb = _kfold_bits_binary_logistic(X_eb, y_tr, all_idx, l2_c, seed=seed, unpenalized_prefix=n_conf)
             else:
                 vb = _nll_bits_binary(X_eb @ w_eb + b_eb, y_tr)
             if vb < best_bits:
@@ -813,20 +832,13 @@ def _fit_soft_floor_binary(
         n_grid = max(1, len(gamma_grid) * len(l2_grid))
         req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
         if (null_bits - best_bits) <= req_gain:
-            w_empty = np.zeros(0, dtype=np.float64)
-            return dict(
-                active_ids=[], weights=w_empty, bias=float(b0),
-                confounder_ids=conf_ids, discovered_ids=[],
-                predict_logits=_make_linear_predictor([], w_empty, float(b0), conf_set),
-                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-            )
+            return _conf_only_return("soft_floor_null_floor")
 
     best_gamma, best_l2, best_scale, best_w_eb, best_b_eb = best_pack
     w_out = best_w_eb * (best_scale / sd)
     b_out = float(best_b_eb) - float(np.dot(mu, w_out))
     pi_full = _sigmoid((cmi - best_gamma * thr) / temp)
-    top_id = int(cand_ids[int(np.argmax(cmi_sub))])
+    top_id = int(disc_cand_ids[int(np.argmax(cmi[disc_cand_ids]))])
     return dict(
         active_ids=cand_ids,
         weights=w_out,
@@ -885,52 +897,68 @@ def _fit_soft_floor_gaussian(
             if 0 <= ci < M and ci not in conf_ids:
                 conf_ids.append(ci)
     conf_set = set(conf_ids)
+    n_conf = len(conf_ids)
     b0 = float(np.mean(y_tr))
+    if n_conf > 0:
+        w_base, b_base = _solve_gaussian_ridge(
+            F_tr, y_tr, conf_ids, l2_reg=1e-4, unpenalized_prefix=n_conf,
+        )
+        base_pred_tr = F_tr[:, conf_ids] @ w_base + b_base
+    else:
+        w_base = np.zeros(0, dtype=np.float64)
+        b_base = float(b0)
+        base_pred_tr = np.full(N_tr, b0, dtype=np.float64)
+
     scr = cmi_screen_gaussian(
-        np.full(N_tr, b0, dtype=np.float64), F_tr, y_tr, set(), rule_bits=rule_bits,
+        base_pred_tr, F_tr, y_tr, conf_set, rule_bits=rule_bits,
         n_null=n_null, alpha=alpha, round_tax_bits=0.0,
         threshold_mode=threshold_mode, seed=seed + 97,
     )
     cmi = scr["cmi_bits"]
     thr = scr["threshold_bits"]
     temp = max(float(soft_floor_temp), 0.25)
-    if float(soft_floor_min_prob) > 0.0:
-        pi_check = _sigmoid((cmi - 0.35 * thr) / temp)
-        cand_ids = [int(i) for i in np.where(pi_check >= float(soft_floor_min_prob))[0]]
-    else:
-        cand_ids = list(range(M))
-    if not cand_ids:
-        w_empty = np.zeros(0, dtype=np.float64)
+
+    def _conf_only_return_g(reason: str) -> Dict[str, object]:
         return dict(
-            active_ids=[], weights=w_empty, bias=float(b0),
-            confounder_ids=conf_ids, discovered_ids=[],
-            predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
-            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_below_min_prob",
+            active_ids=list(conf_ids), weights=w_base.copy(), bias=float(b_base),
+            confounder_ids=list(conf_ids), discovered_ids=[],
+            predict=_make_linear_predictor(list(conf_ids), w_base.copy(), float(b_base), conf_set),
+            n_layers=0, n_hypersphere_zeroed=0, stop_reason=reason,
             val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
         )
 
-    # Exact leakage-free conformal + omnibus permutation null gate:
-    # Prevents Gaussian soft_floor from fitting M noise features in BOTH holdout AND LOO!
-    single_rejected = bool(np.max(scr["net_bits"]) > 0.0) if len(scr["net_bits"]) > 0 else False
+    non_conf_ids = np.array([i for i in range(M) if i not in conf_set], dtype=np.int64)
+    if len(non_conf_ids) == 0:
+        return _conf_only_return_g("soft_floor_below_min_prob")
+
+    if float(soft_floor_min_prob) > 0.0:
+        pi_check = _sigmoid((cmi[non_conf_ids] - 0.35 * thr[non_conf_ids]) / temp)
+        disc_cand_ids = [int(i) for i in non_conf_ids[pi_check >= float(soft_floor_min_prob)]]
+    else:
+        disc_cand_ids = [int(i) for i in non_conf_ids]
+    if not disc_cand_ids:
+        return _conf_only_return_g("soft_floor_below_min_prob")
+
+    # Exact leakage-free conformal + omnibus permutation null gate on non-confounder features:
+    # Prevents Gaussian soft_floor from fitting M noise features on pure noise or pure confounder data!
+    single_rejected = bool(np.max(scr["net_bits"][non_conf_ids]) > 0.0)
     omnibus_rejected = (
         True if single_rejected
         else _omnibus_top_k_rejected(
-            F_tr, y_tr - b0, cmi, is_binary=False, k_top=8,
+            F_tr[:, non_conf_ids], y_tr - base_pred_tr, cmi[non_conf_ids], is_binary=False, k_top=8,
             n_null=max(n_null, 59), alpha=alpha, seed=seed + 193,
         )
     )
     if not single_rejected and not omnibus_rejected:
-        w_empty = np.zeros(0, dtype=np.float64)
-        return dict(
-            active_ids=[], weights=w_empty, bias=float(b0),
-            confounder_ids=conf_ids, discovered_ids=[],
-            predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
-            n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-            val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-        )
+        return _conf_only_return_g("soft_floor_null_floor")
 
+    cand_ids = list(conf_ids) + disc_cand_ids
     if val_mode_used == "holdout" and F_va is not None and y_va is not None:
-        null_bits = _nll_bits_gaussian(np.full(len(y_va), b0, dtype=np.float64), np.asarray(y_va, dtype=np.float64))
+        base_pred_va = (
+            np.asarray(F_va, dtype=np.float64)[:, conf_ids] @ w_base + b_base
+            if n_conf > 0 else np.full(len(y_va), b0, dtype=np.float64)
+        )
+        null_bits = _nll_bits_gaussian(base_pred_va, np.asarray(y_va, dtype=np.float64))
     else:
         null_bits = math.inf
 
@@ -951,13 +979,15 @@ def _fit_soft_floor_gaussian(
     for gamma in gamma_grid:
         pi_sub = _sigmoid((cmi_sub - gamma * thr_sub) / temp)
         scale_sub = np.sqrt(np.maximum(pi_sub, 1e-4))
+        if n_conf > 0:
+            scale_sub[:n_conf] = 1.0  # never shrink protected confounders
         X_eb = Xs * scale_sub[None, :]
         for l2_c in l2_grid:
             if val_mode_used == "loo":
-                vb = _loo_bits_gaussian_ridge(X_eb, y_tr, all_idx, l2_c)
+                vb = _loo_bits_gaussian_ridge(X_eb, y_tr, all_idx, l2_c, unpenalized_prefix=n_conf)
                 w_eb = b_eb = None
             else:
-                w_eb, b_eb = _solve_gaussian_ridge(X_eb, y_tr, all_idx, l2_reg=l2_c)
+                w_eb, b_eb = _solve_gaussian_ridge(X_eb, y_tr, all_idx, l2_reg=l2_c, unpenalized_prefix=n_conf)
                 if val_mode_used == "holdout" and F_va is not None and y_va is not None:
                     w_raw = w_eb * (scale_sub / sd)
                     b_raw = b_eb - float(np.dot(mu, w_raw))
@@ -972,22 +1002,15 @@ def _fit_soft_floor_gaussian(
         n_grid = max(1, len(gamma_grid) * len(l2_grid))
         req_gain = 0.0 if single_rejected else math.log2(float(n_grid) / max(float(alpha), 1e-6))
         if (null_bits - best_bits) <= req_gain:
-            w_empty = np.zeros(0, dtype=np.float64)
-            return dict(
-                active_ids=[], weights=w_empty, bias=float(b0),
-                confounder_ids=conf_ids, discovered_ids=[],
-                predict=_make_linear_predictor([], w_empty, float(b0), conf_set),
-                n_layers=0, n_hypersphere_zeroed=0, stop_reason="soft_floor_null_floor",
-                val_mode_used=val_mode_used, soft_probs=_sigmoid(scr["net_bits"] / temp), history=[],
-            )
+            return _conf_only_return_g("soft_floor_null_floor")
 
     best_gamma, best_l2, best_scale, best_X_eb, best_w_eb, best_b_eb = best_pack
     if best_w_eb is None:
-        best_w_eb, best_b_eb = _solve_gaussian_ridge(best_X_eb, y_tr, all_idx, l2_reg=best_l2)
+        best_w_eb, best_b_eb = _solve_gaussian_ridge(best_X_eb, y_tr, all_idx, l2_reg=best_l2, unpenalized_prefix=n_conf)
     w_out = best_w_eb * (best_scale / sd)
     b_out = float(best_b_eb) - float(np.dot(mu, w_out))
     pi_full = _sigmoid((cmi - best_gamma * thr) / temp)
-    top_id = int(cand_ids[int(np.argmax(cmi_sub))])
+    top_id = int(disc_cand_ids[int(np.argmax(cmi[disc_cand_ids]))])
     return dict(
         active_ids=cand_ids,
         weights=w_out,

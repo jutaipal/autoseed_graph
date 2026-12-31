@@ -50,9 +50,11 @@ def test_public_api():
                  "graph_attachment_rates", "motif_families", "grow_pwm",
                  "dyadic_shell_graph", "permute_fibers", "is_homotypic_local", "filter_homotypic",
                  "soft_graph_pwm_scores", "screen_dyadic_motifs",
+                 "fit_graph_layer_cake", "predict_graph_layer_cake",
                  "cmi_screen_binary", "cmi_screen_multiclass", "cmi_screen_gaussian",
                  "layer_cake_fit_binary", "layer_cake_fit_multiclass", "layer_cake_fit_gaussian",
-                 "crystal_fluid_mdl_gate",
+                 "crystal_fluid_mdl_gate", "hypersphere_denoise_1edit",
+                 "compress_feature_hypersphere",
                  "fit_hierarchical_pwm", "predict_hierarchical_pwm", "transform_hierarchical_pwm",
                  "huddinge_local_maxima_1d", "grow_monomer_pwm", "score_monomer_pwm",
                  "grow_bipartite_pwm", "score_bipartite_pwm"):
