@@ -22,3 +22,22 @@ void levels(I n,const I *ids,const double *w,I *counts,uint8_t *save) {
         if(save!=NULL) save[r]=flags;
     }
 }
+/* Whole-fan-in null. At most 255 synapses on an edge.
+   Stop on first adjacent overlap. */
+void receivers(I n, const I *start, const I *ord, const double *w, I *levels_out) {
+    for (int i=0;i<n;i++) {
+        int lo=1,hi=255,hist[256]={0};
+        int d=start[i+1]-start[i];
+        int top=0,bottom=0,k=0;
+        for (int j=start[i];j<start[i+1];j++) hist[(int)w[ord[j]]]++;
+        int low_used=0,high_used=0;
+        for (;k<d;k++) {
+            while (hist[lo]==low_used) {lo++;low_used=0;}
+            bottom+=lo; low_used++;
+            if (bottom<=top) break;
+            while (hist[hi]==high_used) {hi--;high_used=0;}
+            top+=hi; high_used++;
+        }
+        levels_out[i]=k;
+    }
+}
