@@ -41,3 +41,16 @@ the lowest-error fly counterexample. The other outcomes below are unscored.
   matched ratio and matched absolute gap splits, avoid treating duplicated
   prompts as independent. Fixed checkpoint, no training, no fitted cutoff.
   Do not extrapolate a general ceiling.
+
+## Follow-up, after looking at majority answers
+
+A first-letter control agrees with 409/432 majority choices. Test it on
+unseen pairs CD GH IJ KL RS TW. Use 3:1 ratios at lengths 4, 8, 12, 16 and
+a gap of four at 8, 12, 16 (deduplicate at 8). For each majority identity,
+permute the same tail after placing one of each letter at the start.
+Swap positions 1 and 2. This crosses the leading letter with the majority
+and holds every multiplicity constant. Two distinct tails where possible.
+Report paired switches and accuracy, without training or prompt tuning.
+Use the same endpoint permutations to check whether network maxima in the
+all-input screen are unusual. Receiver shuffles preserve all such maxima
+by construction. No confirmatory p-value claims for these follow-ups.

@@ -1,0 +1,350 @@
+{
+  "seed": 77203,
+  "reference_max": 0.00299072265625,
+  "count": {
+    "all": {
+      "n": 528,
+      "full": 0,
+      "forced": 50,
+      "other": 42,
+      "oracle_constant_per_length": 96,
+      "both": 0,
+      "pairs": 216,
+      "paired_differences": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        8
+      ],
+      "sign_p": 1.0,
+      "change": 58
+    },
+    "4": {
+      "n": 60,
+      "full": 0,
+      "forced": 12,
+      "other": 10,
+      "oracle_constant_per_length": 24,
+      "both": 0,
+      "pairs": 18,
+      "paired_differences": [
+        0,
+        0,
+        0,
+        1,
+        0,
+        1
+      ],
+      "sign_p": 0.5,
+      "change": 9
+    },
+    "8": {
+      "n": 108,
+      "full": 0,
+      "forced": 11,
+      "other": 12,
+      "oracle_constant_per_length": 24,
+      "both": 0,
+      "pairs": 42,
+      "paired_differences": [
+        0,
+        0,
+        0,
+        -1,
+        0,
+        0
+      ],
+      "sign_p": 1.0,
+      "change": 7
+    },
+    "12": {
+      "n": 156,
+      "full": 0,
+      "forced": 14,
+      "other": 10,
+      "oracle_constant_per_length": 24,
+      "both": 0,
+      "pairs": 66,
+      "paired_differences": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        4
+      ],
+      "sign_p": 1.0,
+      "change": 17
+    },
+    "16": {
+      "n": 204,
+      "full": 0,
+      "forced": 13,
+      "other": 10,
+      "oracle_constant_per_length": 24,
+      "both": 0,
+      "pairs": 90,
+      "paired_differences": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        3
+      ],
+      "sign_p": 1.0,
+      "change": 25
+    }
+  },
+  "majority": {
+    "all": {
+      "n": 432,
+      "full": 79,
+      "forced": 337,
+      "other": 95,
+      "oracle_constant_per_length": 216,
+      "both": 157,
+      "pairs": 216,
+      "paired_differences": [
+        32,
+        42,
+        36,
+        50,
+        44,
+        38
+      ],
+      "sign_p": 0.03125,
+      "change": 193
+    },
+    "4": {
+      "n": 36,
+      "full": 2,
+      "forced": 22,
+      "other": 14,
+      "oracle_constant_per_length": 18,
+      "both": 5,
+      "pairs": 18,
+      "paired_differences": [
+        0,
+        0,
+        6,
+        2,
+        0,
+        0
+      ],
+      "sign_p": 0.5,
+      "change": 6
+    },
+    "gap4_n4": {
+      "n": 12,
+      "full": 1,
+      "forced": 8,
+      "other": 4,
+      "oracle_constant_per_length": 6,
+      "both": 2,
+      "pairs": 6,
+      "paired_differences": [
+        0,
+        0,
+        2,
+        2,
+        0,
+        0
+      ],
+      "sign_p": 0.5,
+      "change": 2
+    },
+    "ratio1to3_n4": {
+      "n": 24,
+      "full": 1,
+      "forced": 14,
+      "other": 10,
+      "oracle_constant_per_length": 12,
+      "both": 3,
+      "pairs": 12,
+      "paired_differences": [
+        0,
+        0,
+        4,
+        0,
+        0,
+        0
+      ],
+      "sign_p": 1.0,
+      "change": 4
+    },
+    "8": {
+      "n": 84,
+      "full": 19,
+      "forced": 62,
+      "other": 22,
+      "oracle_constant_per_length": 42,
+      "both": 28,
+      "pairs": 42,
+      "paired_differences": [
+        0,
+        12,
+        2,
+        10,
+        10,
+        6
+      ],
+      "sign_p": 0.0625,
+      "change": 36
+    },
+    "gap4_n8": {
+      "n": 24,
+      "full": 6,
+      "forced": 18,
+      "other": 6,
+      "oracle_constant_per_length": 12,
+      "both": 8,
+      "pairs": 12,
+      "paired_differences": [
+        0,
+        4,
+        0,
+        4,
+        4,
+        0
+      ],
+      "sign_p": 0.25,
+      "change": 10
+    },
+    "ratio1to3_n8": {
+      "n": 24,
+      "full": 6,
+      "forced": 18,
+      "other": 6,
+      "oracle_constant_per_length": 12,
+      "both": 8,
+      "pairs": 12,
+      "paired_differences": [
+        0,
+        4,
+        0,
+        4,
+        4,
+        0
+      ],
+      "sign_p": 0.25,
+      "change": 10
+    },
+    "12": {
+      "n": 132,
+      "full": 29,
+      "forced": 104,
+      "other": 28,
+      "oracle_constant_per_length": 66,
+      "both": 52,
+      "pairs": 66,
+      "paired_differences": [
+        14,
+        10,
+        10,
+        22,
+        10,
+        10
+      ],
+      "sign_p": 0.03125,
+      "change": 66
+    },
+    "gap4_n12": {
+      "n": 24,
+      "full": 5,
+      "forced": 16,
+      "other": 8,
+      "oracle_constant_per_length": 12,
+      "both": 8,
+      "pairs": 12,
+      "paired_differences": [
+        4,
+        0,
+        0,
+        4,
+        0,
+        0
+      ],
+      "sign_p": 0.5,
+      "change": 12
+    },
+    "ratio1to3_n12": {
+      "n": 24,
+      "full": 6,
+      "forced": 18,
+      "other": 6,
+      "oracle_constant_per_length": 12,
+      "both": 9,
+      "pairs": 12,
+      "paired_differences": [
+        0,
+        4,
+        0,
+        4,
+        4,
+        0
+      ],
+      "sign_p": 0.25,
+      "change": 12
+    },
+    "16": {
+      "n": 180,
+      "full": 29,
+      "forced": 149,
+      "other": 31,
+      "oracle_constant_per_length": 90,
+      "both": 72,
+      "pairs": 90,
+      "paired_differences": [
+        18,
+        20,
+        18,
+        16,
+        24,
+        22
+      ],
+      "sign_p": 0.03125,
+      "change": 85
+    },
+    "gap4_n16": {
+      "n": 24,
+      "full": 2,
+      "forced": 20,
+      "other": 4,
+      "oracle_constant_per_length": 12,
+      "both": 10,
+      "pairs": 12,
+      "paired_differences": [
+        4,
+        4,
+        4,
+        0,
+        4,
+        0
+      ],
+      "sign_p": 0.125,
+      "change": 12
+    },
+    "ratio1to3_n16": {
+      "n": 24,
+      "full": 5,
+      "forced": 18,
+      "other": 6,
+      "oracle_constant_per_length": 12,
+      "both": 8,
+      "pairs": 12,
+      "paired_differences": [
+        0,
+        2,
+        4,
+        4,
+        2,
+        0
+      ],
+      "sign_p": 0.125,
+      "change": 10
+    }
+  }
+}
