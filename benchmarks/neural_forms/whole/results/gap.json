@@ -1,0 +1,14 @@
+{
+  "active_receivers": 253,
+  "active_senders": 253,
+  "blocks": 1676,
+  "controls": {},
+  "distinct_patterns": 573,
+  "edges": 1028,
+  "exact": 304,
+  "loops_removed": 3,
+  "name": "gap",
+  "near": 796,
+  "nodes": 279,
+  "total_weight": 1774
+}
