@@ -1,5 +1,7 @@
 # Can a pair of neurons share a calculation?
 
+[Six-neuron study](larger/README.md) compares six mathematical forms across animals, digit RNNs and Pythia-70M.
+
 [Whole worm and larval fly follow-up](whole/README.md) covers the complete networks and a check for differences in node strength.
 
 The SAN writer recovered **|x₀ + x₁|** from 96 queries to a two-ReLU network.
@@ -141,7 +143,8 @@ set -e
 work=$(mktemp -d)
 nohup git clone --filter=blob:none --sparse --no-checkout --depth 1 -b math-graph-neural-pilot https://github.com/jutaipal/self-abstracting-networks.git "$work/san"
 nohup git -C "$work/san" sparse-checkout set san tests benchmarks/polynomial_graph
-nohup git -C "$work/san" checkout --detach 878930447a7d9df26be24dba5ac52a34d87971e9
+nohup git -C "$work/san" fetch --depth=1 --filter=blob:none origin 878930447a7d9df26be24dba5ac52a34d87971e9
+nohup git -C "$work/san" checkout --detach FETCH_HEAD
 export PYTHONPATH="$work/san" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 nohup python -m unittest discover -s "$work/san/tests" -p 'test_polynomial*.py' > "$work/san-tests.log" 2>&1
 cd benchmarks/neural_forms
